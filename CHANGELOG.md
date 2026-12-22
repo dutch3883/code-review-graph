@@ -4,11 +4,11 @@
 
 ### Fixed
 
-- Scala calls written without parentheses, such as `api.ensureConfigured`, now
-  count as calls, so `callers_of` lists them. Only a `def` with no parameter
-  list can be their target; other field reads are left out. After an update, a
-  call in an unchanged file to a newly added `def` shows up once that file
-  changes or the graph is rebuilt.
+- Scala calls written without parentheses, such as `api.ensureConfigured`, now count as
+  calls, so `callers_of` lists them. The receiver must have a declared type in scope, and
+  that type must declare a `def` of that name with no parameter list; every other member
+  read is left out. After an update, a call in an unchanged file to a newly added `def`
+  shows up once that file changes or the graph is rebuilt.
 
 ### Changed
 

@@ -39,7 +39,6 @@ from .constants import (
     IMPORT_SCOPE_PACKAGE,
     IMPORT_SCOPE_TREE,
     normalize_file_path,
-    parenless_call_admits,
     release_os_memory,
 )
 from .custom_languages import CustomLanguage, load_custom_languages
@@ -4749,7 +4748,7 @@ class CodeParser:
             edges = [
                 e for e in edges
                 if e.extra.get("call_syntax") != "parenless"
-                or (e.source, e.target, e.line) not in calls
+                or ("receiver_type" in e.extra and (e.source, e.target, e.line) not in calls)
             ]
 
         if language == "java":
@@ -8470,7 +8469,6 @@ class CodeParser:
         symbols: dict[str, list[tuple[str, Optional[str]]]] = {}
         callable_symbols: dict[str, list[tuple[str, Optional[str]]]] = {}
         source_scopes: dict[str, Optional[str]] = {}
-        declarations: dict[str, tuple[str, Optional[str]]] = {}
         for node in nodes:
             if node.kind in ("Function", "Class", "Type", "Test"):
                 bare = node.name
@@ -8484,7 +8482,6 @@ class CodeParser:
                 ):
                     callable_symbols[bare].append(entry)
                 source_scopes[qualified] = node.parent_name
-                declarations[qualified] = (node.kind, node.params)
 
         go_receivers = {
             self._node_qualified(node): node.extra["go_receiver"]
@@ -8523,18 +8520,18 @@ class CodeParser:
 
         def candidate_entries(
             target: str,
-            edge: EdgeInfo,
+            edge_kind: str,
         ) -> list[tuple[str, Optional[str]]]:
-            entries = [
-                entry for entry in symbols.get(target, [])
-                if parenless_call_admits(edge.extra, *declarations[entry[0]])
-            ]
-            if is_cpp and edge.kind == "CALLS":
+            entries = symbols.get(target, [])
+            if is_cpp and edge_kind == "CALLS":
                 return callable_symbols.get(target) or entries
             return entries
 
         resolved: list[EdgeInfo] = []
         for edge in edges:
+            if edge.extra.get("call_syntax") == "parenless":
+                resolved.append(edge)
+                continue
             if (
                 edge.kind == "REFERENCES"
                 and edge.extra.get("julia_qualified_def")
@@ -8561,7 +8558,7 @@ class CodeParser:
                 and "::" not in edge.target
                 and (not has_receiver or receiver in ("self", "this"))
             ):
-                entries = candidate_entries(edge.target, edge)
+                entries = candidate_entries(edge.target, edge.kind)
                 local = [qualified for qualified, parent in entries if parent == scope]
                 if len(local) == 1:
                     edge = EdgeInfo(
@@ -8594,7 +8591,7 @@ class CodeParser:
                 candidates = [
                     qualified
                     for qualified, parent_scope in candidate_entries(
-                        edge.target, edge,
+                        edge.target, edge.kind,
                     )
                     if parent_scope == source_scopes.get(edge.source)
                 ]
@@ -8639,7 +8636,7 @@ class CodeParser:
             ):
                 receiver_candidates = [
                     qualified
-                    for qualified, _ in candidate_entries(edge.target, edge)
+                    for qualified, _ in candidate_entries(edge.target, edge.kind)
                 ]
                 edge = EdgeInfo(
                     kind=edge.kind,
@@ -8664,7 +8661,7 @@ class CodeParser:
                 explicit_scope, bare_target = edge.target.rsplit("::", 1)
                 global_scope = edge.target.startswith("::")
                 explicit_scope = explicit_scope.lstrip(":").replace("::", ".")
-                scoped_entries = candidate_entries(bare_target, edge)
+                scoped_entries = candidate_entries(bare_target, edge.kind)
                 if explicit_scope:
                     explicit_preferred_scopes: list[str] = []
                     source_scope = source_scopes.get(edge.source)
@@ -8727,7 +8724,7 @@ class CodeParser:
                 and "::" not in edge.target
                 and (not has_receiver or cpp_lexical_receiver)
             ):
-                entries = candidate_entries(edge.target, edge)
+                entries = candidate_entries(edge.target, edge.kind)
                 candidates = [qualified for qualified, _ in entries]
                 if is_cpp and entries:
                     source_scope = source_scopes.get(edge.source)
@@ -8904,11 +8901,13 @@ class CodeParser:
         "python", "kotlin", "java", "javascript", "typescript", "tsx", "php",
         "csharp",
     })
+    # Typed for parenless reads only, so not in the set above.
+    _TYPED_READ_LANGUAGES = frozenset({"scala"})
     # Languages whose declared receiver type is kept on the edge even when this
     # file cannot say where the type is declared: a Java class in the same
     # package needs no import. The graph-wide resolver finds the class.
     _UNRESOLVED_TYPE_LANGUAGES = frozenset({
-        "java", "kotlin", "javascript", "typescript", "tsx",
+        "java", "kotlin", "javascript", "typescript", "tsx", "scala",
     })
     _TRANSPARENT_TYPE_WRAPPERS = frozenset({"Annotated", "Optional", "Type"})
     _NON_RECEIVER_TYPE_NAMES = frozenset({
@@ -8936,7 +8935,7 @@ class CodeParser:
         plus the constructed class scope for conservative graph-wide resolution.
         Unknown or ambiguous types keep their existing bare targets.
         """
-        if language not in self._TYPED_CALL_LANGUAGES:
+        if language not in self._TYPED_CALL_LANGUAGES | self._TYPED_READ_LANGUAGES:
             return {}
 
         class_types = set(self._class_types.get(language, []))
@@ -8954,6 +8953,7 @@ class CodeParser:
             "tsx": {"statement_block"},
             "php": {"compound_statement"},
             "csharp": {"block"},
+            "scala": {"block", "indented_block"},
         }.get(language, set())
         targets: dict[tuple[int, str, str], tuple[Optional[str], str, str]] = {}
         declared_type_parameters: list[set[str]] = []
@@ -9101,7 +9101,8 @@ class CodeParser:
                             type_name = receiver
                             evidence = "class_receiver"
                     if type_name:
-                        target = self._resolve_typed_method_target(
+                        # The graph decides whether a read is a call, so no target here.
+                        target = None if language == "scala" else self._resolve_typed_method_target(
                             type_name,
                             method,
                             file_path,
@@ -9210,6 +9211,7 @@ class CodeParser:
             "typescript": {"required_parameter", "optional_parameter"},
             "tsx": {"required_parameter", "optional_parameter"},
             "csharp": {"parameter"},
+            "scala": {"parameter"},
         }.get(language, set())
 
         stop_types = set(self._function_types.get(language, []))
@@ -9300,6 +9302,16 @@ class CodeParser:
                 None,
             )
             self._store_typed_binding(result, name_node, type_node)
+
+        elif language == "scala" and node.type in (
+            "class_parameter", "parameter", "val_definition", "var_definition",
+            "val_declaration", "var_declaration",
+        ):
+            name_node = node.child_by_field_name("name") or node.child_by_field_name("pattern")
+            if name_node is not None and name_node.type == "identifier":
+                # An untyped ``val`` still hides an outer name, hence "".
+                result[name_node.text.decode("utf-8", errors="replace")] = ""
+                self._store_typed_binding(result, name_node, node.child_by_field_name("type"))
 
         elif language == "java" and node.type in (
             "formal_parameter", "spread_parameter",
@@ -18280,7 +18292,7 @@ class CodeParser:
                 if member_call:
                     call_extra["member_call"] = member_call
             if (
-                language in self._TYPED_CALL_LANGUAGES
+                language in self._TYPED_CALL_LANGUAGES | self._TYPED_READ_LANGUAGES
                 or language in ("cpp", "go", "rust")
             ):
                 receiver, method_name = self._get_member_call_receiver_method(
@@ -18405,12 +18417,7 @@ class CodeParser:
                 target = self._qualify(
                     call_name.rsplit("::", 1)[-1], file_path, enclosing_class,
                 )
-            elif (
-                receiver_name
-                or call_extra.get("receiver_form") == "expression"
-                # A member name says nothing about imports or this file's scope.
-                or call_extra.get("call_syntax") == "parenless"
-            ):
+            elif receiver_name or call_extra.get("receiver_form") == "expression":
                 target = call_name
             else:
                 target = self._resolve_call_target(
@@ -18572,6 +18579,16 @@ class CodeParser:
             return (
                 receiver.text.decode("utf-8", errors="replace"),
                 method_name,
+            )
+
+        if language == "scala" and node.type == "field_expression":
+            receiver = node.child_by_field_name("value")
+            method = node.child_by_field_name("field")
+            if receiver is None or method is None or receiver.type != "identifier":
+                return None, None
+            return (
+                receiver.text.decode("utf-8", errors="replace"),
+                method.text.decode("utf-8", errors="replace"),
             )
 
         if language == "rust" and node.type == "call_expression":
