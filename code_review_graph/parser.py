@@ -4143,6 +4143,20 @@ _POWERSHELL_SCOPE_RE = re.compile(r"^(?:global|local|private|script):", re.IGNOR
 _TYPED_READ_KEY = "__crg_typed_read__:"
 
 
+def _typed_read_key(node) -> str:
+    return f"{_TYPED_READ_KEY}{node.start_byte}:{node.end_byte}"
+
+
+class _TypedRead(NamedTuple):
+    """How one grammar writes a member read that may be a call."""
+
+    node_type: str
+    receiver_field: str
+    method_field: str
+    # The parent field that makes a member access something other than a read.
+    not_a_read: dict[str, str]
+
+
 class CodeParser:
     """Parses source files using Tree-sitter and extracts structural information."""
 
@@ -8894,15 +8908,15 @@ class CodeParser:
         "csharp",
     })
     # Member reads that are calls when the receiver's declared type says so.
-    _TYPED_READ_NODE_TYPES = {"scala": "field_expression"}
-    # Typed for those reads only, so not in the set above.
-    _TYPED_BINDING_LANGUAGES = _TYPED_CALL_LANGUAGES | frozenset(_TYPED_READ_NODE_TYPES)
-    # The parent field that makes a member access something other than a read.
-    _SCALA_NOT_A_READ = {
-        "call_expression": "function",
-        "generic_function": "function",
-        "assignment_expression": "left",
+    _TYPED_READS = {
+        "scala": _TypedRead("field_expression", "value", "field", {
+            "call_expression": "function",
+            "generic_function": "function",
+            "assignment_expression": "left",
+        }),
     }
+    # Typed for those reads only, so not in the set above.
+    _TYPED_BINDING_LANGUAGES = _TYPED_CALL_LANGUAGES | frozenset(_TYPED_READS)
     # Languages whose declared receiver type is kept on the edge even when this
     # file cannot say where the type is declared: a Java class in the same
     # package needs no import. The graph-wide resolver finds the class.
@@ -9024,6 +9038,13 @@ class CodeParser:
                     for child in node.named_children:
                         if child.type == "local_function_statement":
                             scoped[_csharp_name(child.child_by_field_name("name"))] = ""
+                elif language == "scala":
+                    for child in node.named_children:
+                        name_node = child.child_by_field_name("name")
+                        if name_node is not None and child.type in (
+                            "function_definition", "function_declaration", "object_definition",
+                        ):
+                            scoped[name_node.text.decode("utf-8", errors="replace")] = ""
                 for child in node.children:
                     walk(child, scoped, class_fields, depth + 1)
                 if language == "php":
@@ -9148,7 +9169,6 @@ class CodeParser:
                             else node.start_point[0] + 1
                         )
                         key = (position, receiver, method)
-                        read_key = f"{_TYPED_READ_KEY}{node.start_byte}:{node.end_byte}"
                         if target:
                             targets[key] = (target, type_name, evidence)
                         elif (
@@ -9170,7 +9190,7 @@ class CodeParser:
                                 )
                                 if is_read:
                                     # ``_extract_calls`` emits only these reads.
-                                    import_map[read_key] = ""
+                                    import_map[_typed_read_key(node)] = ""
                 elif method and language == "php" and node.type in (
                     "member_call_expression", "nullsafe_member_call_expression",
                 ):
@@ -9219,6 +9239,10 @@ class CodeParser:
             if depth > self._MAX_AST_DEPTH:
                 return
             if node is not class_node and node.type in class_types:
+                return
+            if language == "scala" and node.type in (
+                "block", "indented_block", "lambda_expression", "case_clause",
+            ):
                 return
             if node is not class_node and node.type in function_types:
                 if language in ("javascript", "typescript", "tsx"):
@@ -9313,11 +9337,21 @@ class CodeParser:
                 if node is None:
                     continue
             if node.type == "identifier":
-                result[node.text.decode("utf-8", errors="replace")] = ""
-                self._store_typed_binding(result, node, type_node)
+                self._store_scala_binding(result, node, type_node)
             elif node.type != "stable_identifier":
                 pending.extend(node.named_children)
         return result
+
+    def _store_scala_binding(self, result: dict[str, str], name_node, type_node) -> None:
+        """Bind a name, to "" unless its type is one class, plain or applied."""
+        # Even an untyped name hides an outer one.
+        result[name_node.text.decode("utf-8", errors="replace")] = ""
+        if type_node is not None and type_node.type == "generic_type":
+            type_node = type_node.child_by_field_name("type")
+        if type_node is not None and type_node.type in (
+            "type_identifier", "stable_type_identifier",
+        ):
+            self._store_typed_binding(result, name_node, type_node)
 
     def _typed_bindings_from_node(
         self,
@@ -9366,9 +9400,7 @@ class CodeParser:
         ):
             name_node = node.child_by_field_name("name") or node.child_by_field_name("pattern")
             if name_node is not None and name_node.type == "identifier":
-                # An untyped ``val`` still hides an outer name, hence "".
-                result[name_node.text.decode("utf-8", errors="replace")] = ""
-                self._store_typed_binding(result, name_node, node.child_by_field_name("type"))
+                self._store_scala_binding(result, name_node, node.child_by_field_name("type"))
             else:
                 result.update(self._scala_bound_names(name_node))
 
@@ -18220,9 +18252,9 @@ class CodeParser:
 
         is_read = self._is_typed_read(child, language)
         if is_read:
-            if f"{_TYPED_READ_KEY}{child.start_byte}:{child.end_byte}" not in (import_map or {}):
+            if _typed_read_key(child) not in (import_map or {}):
                 return False
-            written_as = self._SCALA_NOT_A_READ.get(child.parent.type)
+            written_as = self._TYPED_READS[language].not_a_read.get(child.parent.type)
             if written_as and child.parent.child_by_field_name(written_as) == child:
                 return False
 
@@ -18618,7 +18650,8 @@ class CodeParser:
         return CodeParser._get_js_static_member_path(callee)
 
     def _is_typed_read(self, node, language: str) -> bool:
-        return self._TYPED_READ_NODE_TYPES.get(language) == node.type
+        read = self._TYPED_READS.get(language)
+        return read is not None and read.node_type == node.type
 
     def _get_member_call_receiver_method(
         self,
@@ -18648,8 +18681,9 @@ class CodeParser:
             )
 
         if self._is_typed_read(node, language):
-            receiver = node.child_by_field_name("value")
-            method = node.child_by_field_name("field")
+            read = self._TYPED_READS[language]
+            receiver = node.child_by_field_name(read.receiver_field)
+            method = node.child_by_field_name(read.method_field)
             if receiver is None or method is None or receiver.type != "identifier":
                 return None, None
             return (
@@ -26468,7 +26502,7 @@ class CodeParser:
         first = node.children[0]
 
         if self._is_typed_read(node, language):
-            field = node.child_by_field_name("field")
+            field = node.child_by_field_name(self._TYPED_READS[language].method_field)
             return field.text.decode("utf-8", errors="replace") if field else None
 
         if language == "rust" and node.type == "call_expression":

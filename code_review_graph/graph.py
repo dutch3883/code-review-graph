@@ -592,6 +592,10 @@ def _edge_import_scope(extra: Optional[str]) -> Optional[str]:
     return scope if isinstance(scope, str) else None
 
 
+def _is_parenless_read(edge_extra: dict) -> bool:
+    return edge_extra.get(CALL_SYNTAX_KEY) == CALL_SYNTAX_PARENLESS
+
+
 def _edge_extra_is_unresolved(extra: Optional[str]) -> bool:
     """True when an edge's ``extra`` marks its endpoint as unresolved.
 
@@ -2557,7 +2561,10 @@ class GraphStore:
     def iter_edges_by_target_name(
         self, name: str, kind: str = "CALLS", language: str | None = None,
     ) -> Iterator[GraphEdge]:
-        """Yield exact bare-target edges without materializing all matches."""
+        """Yield exact bare-target edges without materializing all matches.
+
+        A parenless read still under a bare name is not a call, so it is left out.
+        """
         if language:
             languages = _compatible_edge_languages(language)
             placeholders = ", ".join("?" for _ in languages)
@@ -2574,7 +2581,9 @@ class GraphStore:
                 (name, kind),
             )
         for row in rows:
-            yield self._row_to_edge(row)
+            edge = self._row_to_edge(row)
+            if not _is_parenless_read(edge.extra):
+                yield edge
 
     def iter_unbound_inheritance_edges(
         self,
@@ -3624,7 +3633,7 @@ class GraphStore:
         parent_name: str | None,
     ) -> bool:
         """Row-level form of :meth:`receiver_evidence_admits`."""
-        if edge_extra.get(CALL_SYNTAX_KEY) == CALL_SYNTAX_PARENLESS:
+        if _is_parenless_read(edge_extra):
             # Still bare, so no declared type has proved this read is a call.
             return False
         if _go_declared_receiver(edge_extra) is not None:

@@ -16,6 +16,7 @@ import pytest
 from code_review_graph.graph import GraphStore
 from code_review_graph.incremental import get_db_path
 from code_review_graph.parser import CodeParser, EdgeInfo
+from code_review_graph.refactor import rename_preview
 from code_review_graph.tools.build import build_or_update_graph
 from code_review_graph.tools.query import query_graph
 
@@ -271,20 +272,55 @@ class S(api: Api) {
     assert _parenless_edges(tmp_path) == []
 
 
-def test_an_unproven_read_is_no_caller_before_postprocessing(tmp_path):
-    (tmp_path / ".git").mkdir()
+def _build_unresolved(root: Path) -> None:
+    (root / ".git").mkdir()
     user = "class User { def id(x: Int): Int = x }"
-    (tmp_path / "User.scala").write_text(user, encoding="utf-8")
+    (root / "User.scala").write_text(user, encoding="utf-8")
     test = "class ReportTest { def test_print(user: User) = user.id }"
-    (tmp_path / "ReportTest.scala").write_text(test, encoding="utf-8")
+    (root / "ReportTest.scala").write_text(test, encoding="utf-8")
     built = build_or_update_graph(
-        full_rebuild=True, repo_root=str(tmp_path), postprocess="none",
+        full_rebuild=True, repo_root=str(root), postprocess="none",
     )
     assert built["status"] == "ok"
+    assert ("ReportTest.test_print", "id") in _parenless_edges(root)
+
+
+def test_an_unproven_read_is_no_caller_before_postprocessing(tmp_path):
+    _build_unresolved(tmp_path)
 
     assert _callers(tmp_path, "User.scala", "User.id") == set()
     target = f"{(tmp_path.resolve() / 'User.scala').as_posix()}::User.id"
     assert query_graph("tests_for", target, repo_root=str(tmp_path))["results"] == []
+
+
+def test_an_unproven_read_is_not_renamed_before_postprocessing(tmp_path):
+    _build_unresolved(tmp_path)
+
+    with GraphStore(get_db_path(tmp_path)) as store:
+        preview = rename_preview(store, "id", "key")
+
+    assert [Path(edit["file"]).name for edit in preview["edits"]] == ["User.scala"]
+
+
+def test_an_unproven_read_is_no_route_before_postprocessing(tmp_path):
+    (tmp_path / ".git").mkdir()
+    (tmp_path / "Report.scala").write_text(
+        "class User { def id(x: Int): Int = x }\nclass Report { def show(u: User) = u.id }",
+        encoding="utf-8",
+    )
+    built = build_or_update_graph(
+        full_rebuild=True, repo_root=str(tmp_path), postprocess="none",
+    )
+    assert built["status"] == "ok"
+    assert _parenless_edges(tmp_path) == [("Report.show", "id")]
+
+    report = (tmp_path.resolve() / "Report.scala").as_posix()
+    result = query_graph(
+        "path_to", f"{report}::Report.show", repo_root=str(tmp_path), to=f"{report}::User.id",
+    )
+
+    assert result["status"] == "ok", result
+    assert result["results"] == []
 
 
 @pytest.mark.parametrize("line", [
@@ -349,6 +385,95 @@ def test_known_limit_an_inherited_def_is_not_bound(tmp_path):
     assert _parenless_edges(tmp_path) == []
 
 
+_INITIALIZERS_WITH_A_LOCAL = [
+    "{{\n    val api: {type} = make()\n    1\n  }}",
+    "if (ready) {{\n    val api: {type} = make()\n    1\n  }} else 2",
+    "if (ready)\n    val api: {type} = make()\n    api\n  else make()",
+    "xs.map((x: Int) => {{\n    val api: {type} = make()\n    x\n  }})",
+    "x match {{ case 1 => val api: {type} = make(); 1 }}",
+]
+
+
+@pytest.mark.parametrize("initializer", _INITIALIZERS_WITH_A_LOCAL)
+def test_a_local_in_a_field_initializer_is_no_field(tmp_path, initializer):
+    local = initializer.format(type="Api")
+    _build(tmp_path, {
+        "app/Api.scala": _API,
+        "app/S.scala": f"""\
+class S extends Base {{
+  val h = {local}
+  def run = api.ensureConfigured
+}}
+""",
+    })
+
+    assert _parenless_edges(tmp_path) == []
+
+
+@pytest.mark.parametrize("initializer", _INITIALIZERS_WITH_A_LOCAL)
+def test_a_local_in_a_field_initializer_hides_no_field(tmp_path, initializer):
+    local = initializer.format(type="Other")
+    _build(tmp_path, {
+        "app/Api.scala": _API,
+        "app/S.scala": f"""\
+class S(api: Api) {{
+  val h = {local}
+  def run = api.ensureConfigured
+}}
+""",
+    })
+
+    assert _parenless_edges(tmp_path) == [("S.run", "Api.scala::Api.ensureConfigured")]
+
+
+@pytest.mark.parametrize("local", ["def api = make()", "object api"])
+def test_a_local_def_or_object_hides_the_outer_typed_name(tmp_path, local):
+    _build(tmp_path, {
+        "app/Api.scala": _API,
+        "app/S.scala": f"""\
+class S(api: Api) {{
+  def run = {{
+    {local}
+    api.ensureConfigured
+  }}
+}}
+""",
+    })
+
+    assert _parenless_edges(tmp_path) == []
+
+
+@pytest.mark.parametrize("declared", [
+    "Api*", "(Api, Int)", "Api => Unit", "=> Api", "Optional[Api]", "Type[Api]",
+])
+def test_a_type_that_only_mentions_the_class_gives_no_type(tmp_path, declared):
+    _build(tmp_path, {
+        "app/Api.scala": _API,
+        "app/S.scala": f"class S {{ def run(api: {declared}) = api.ensureConfigured }}",
+    })
+
+    assert _parenless_edges(tmp_path) == []
+
+
+@pytest.mark.parametrize("declared", ["Api[F]", "app.Api", "app.Api[F]"])
+def test_an_applied_or_qualified_type_binds(tmp_path, declared):
+    _build(tmp_path, {
+        "app/Api.scala": _API,
+        "app/S.scala": f"class S {{ def run(api: {declared}) = api.ensureConfigured }}",
+    })
+
+    assert _parenless_edges(tmp_path) == [("S.run", "Api.scala::Api.ensureConfigured")]
+
+
+def test_the_same_read_twice_on_one_line_is_two_edges(tmp_path):
+    _build(tmp_path, {
+        "app/A.scala": "trait A { def run: Int }",
+        "app/S.scala": "class S(a: A) { def go = a.run + a.run }",
+    })
+
+    assert _parenless_edges(tmp_path) == [("S.go", "A.scala::A.run")] * 2
+
+
 def test_a_generic_receiver_type_binds_to_its_class(tmp_path):
     _build(tmp_path, {
         "app/Service.scala": "trait Service[F] { def ping: F }",
@@ -395,6 +520,10 @@ def _build_then_change(root: Path, files: dict[str, str], changed: str, text: st
     _git(root, "add", ".")
     _git(root, "commit", "-qm", "init")
     assert build_or_update_graph(full_rebuild=True, repo_root=str(root))["status"] == "ok"
+    if "def ensureConfigured" in files["Api.scala"]:
+        assert _parenless_edges(root) == [
+            ("Service.connect", "Api.scala::Api.ensureConfigured"),
+        ]
     (root / changed).write_text(text, encoding="utf-8")
     assert build_or_update_graph(repo_root=str(root), base="HEAD")["status"] == "ok"
 
@@ -448,9 +577,12 @@ _SAMPLE_CALLS = [
 
 
 def _ambiguous_apply(root: Path) -> dict:
-    target = f"{(root.resolve() / 'sample.scala').as_posix()}::UserService"
+    sample = root.resolve() / "sample.scala"
+    target = f"{sample.as_posix()}::UserService"
+    nodes, _ = CodeParser().parse_file(sample)
+    _, companion = [n for n in nodes if n.name == "UserService" and n.kind == "Class"]
     return {
-        "ambiguous_targets": [target, f"{target}:S3ffb52eb0d7a"],
+        "ambiguous_targets": [target, f"{target}:S{GraphStore._semantic_disambiguator(companion)}"],
         "ambiguous_target_count": 2,
         "ambiguous_targets_truncated": False,
         "collision_endpoint": target,
@@ -479,13 +611,14 @@ def test_parenthesised_calls_are_extracted_as_before(tmp_path):
     ]
 
 
-def test_a_wildcard_parameter_binds_no_name(tmp_path):
+@pytest.mark.parametrize("parameter", ["_", "_: Other"])
+def test_a_wildcard_parameter_binds_no_name(tmp_path, parameter):
     _build(tmp_path, {
         "app/Api.scala": _API,
-        "app/S.scala": """\
-class S(api: Api) {
-  def run = xs.map((_) => api.ensureConfigured)
-}
+        "app/S.scala": f"""\
+class S(api: Api) {{
+  def run = xs.map(({parameter}) => api.ensureConfigured)
+}}
 """,
     })
 

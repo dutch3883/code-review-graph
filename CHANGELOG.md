@@ -6,16 +6,28 @@
 
 - Scala calls written without parentheses, such as `api.ensureConfigured`, now count as
   calls, so `callers_of` lists them and a test that reads one covers it. A read counts
-  only when its receiver is a plain name with a declared type in scope, and that type
-  itself declares a `def` of that name with no parameter list. Every other member read is
-  left out: untyped, chained (`a.b.c`), `this.x`, object (`Config.x`) and wrapped
-  (`Option[Api]`) receivers, type aliases, and a `def` the type only inherits. The type is
+  only when its receiver is a plain name with a declared type in scope, that type is one
+  class written plain, package-qualified or with type arguments (`Api`, `pkg.Api`,
+  `Api[F]`), and the class itself declares a `def` of that name with no parameter list.
+  Every other member read is left out: untyped, chained (`a.b.c`), `this.x` and object
+  (`Config.x`) receivers; repeated (`Api*`), tuple, function (`Api => Unit`), by-name
+  (`=> Api`), compound (`Api with B`), intersection (`Api & B`), union, annotated and singleton
+  types; `Optional[Api]` and `Type[Api]`; type aliases; and a `def` the type only inherits.
+  Another wrapper such as `Option[Api]` is read as `Option`, not `Api`. A parameterless
+  `def` that the graph stores as a test (such as `test_...`) is not a target. The type is
   matched by its simple name, so two types with one name that both declare the `def` leave
   the read out, and a type from outside the graph can be taken for a same-named one inside
-  it. A graph built before this change needs one full `code-review-graph build` to gain
-  these calls. After an incremental update, a read in an unchanged file is looked at again
-  only when that file is parsed again: this applies to a `def` added later, `def x()`
-  changed to `def x`, `val x` changed to `def x`, and a receiver's type added or renamed.
+  it. A `val` declared inside an anonymous class body (`new R { val api: Api = ... }`)
+  in a field initializer is still taken for a field of the enclosing class. A graph built
+  before this change needs one full `code-review-graph build` to gain these calls. After
+  an incremental update, a read in an unchanged file is looked at again only when that
+  file is parsed again: this applies to a `def` added later, `def x()` changed to `def x`,
+  `val x` changed to `def x`, and a receiver's type added or renamed. When the `def` a
+  read was bound to is removed or gains a parameter list, the edge is deleted on the next
+  update, so `detect-changes` run after it does not list that reader as a user of the
+  removed `def`. In a graph built with postprocessing off, reads are not yet checked:
+  dead-code detection still counts one as a use of any same-named symbol, and
+  `callees_of` lists its bare name.
 
 ### Changed
 
