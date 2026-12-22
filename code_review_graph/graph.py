@@ -28,6 +28,8 @@ if TYPE_CHECKING:
 
 from .constants import (
     BFS_ENGINE,
+    CALL_SYNTAX_KEY,
+    CALL_SYNTAX_PARENLESS,
     CALLER_TEST_ROUTE_DEPTH,
     CALLER_TEST_ROUTE_MAX_CALLERS,
     CLAIMED_ENDPOINT_KEY,
@@ -1391,6 +1393,12 @@ class GraphStore:
             self._cache_epoch += 1
             self._nxg_cache = None
             self._bare_endpoint_context_cache = None
+
+    def _drop_networkx_cache(self) -> None:
+        """For edge rewrites, which leave the bare-endpoint context valid."""
+        with self._cache_lock:
+            self._cache_epoch += 1
+            self._nxg_cache = None
 
     def shrink_memory(self, clear_nx_cache: bool = True) -> None:
         """Release cached in-memory structures and shrink SQLite page cache."""
@@ -3616,6 +3624,9 @@ class GraphStore:
         parent_name: str | None,
     ) -> bool:
         """Row-level form of :meth:`receiver_evidence_admits`."""
+        if edge_extra.get(CALL_SYNTAX_KEY) == CALL_SYNTAX_PARENLESS:
+            # Still bare, so no declared type has proved this read is a call.
+            return False
         if _go_declared_receiver(edge_extra) is not None:
             # A call on a Go value never reaches a package-level function.
             # Any method may: the declared type can be an alias of another
@@ -3677,6 +3688,8 @@ class GraphStore:
         is not sufficient evidence: unrelated repositories often contain one
         matching helper by coincidence. The candidate must be in the call-site
         file or in exactly one file imported by that file.
+
+        Scala parenless reads bind by declared type; unbound ones are deleted.
 
         Returns the number of resolved edges.
         """
@@ -4411,14 +4424,14 @@ class GraphStore:
         language_lookup: dict[str, str] = {}
         parameterless: set[str] = set()
         for row in conn.execute(
-            "SELECT name, qualified_name, file_path, parent_name, kind, language, params "
-            "FROM nodes WHERE kind IN ('Function', 'Test', 'Class')"
+            "SELECT name, qualified_name, file_path, parent_name, kind, language, "
+            "params IS NULL AS no_params FROM nodes WHERE kind IN ('Function', 'Test', 'Class')"
         ).fetchall():
             node_lookup.setdefault(row["name"], []).append(
                 (row["qualified_name"], row["file_path"]),
             )
             parent_lookup[row["qualified_name"]] = row["parent_name"]
-            if row["kind"] == "Function" and row["params"] is None:
+            if row["no_params"] and row["kind"] == "Function" and row["language"] == "scala":
                 parameterless.add(row["qualified_name"])
             if row["language"] == "ruby":
                 ruby_nodes.add(row["qualified_name"])
@@ -4443,7 +4456,10 @@ class GraphStore:
         return result
 
     def _resolve_bare_endpoints(self, kind: str, endpoint: str) -> int:
-        """Resolve a bare edge endpoint only when one candidate has evidence."""
+        """Resolve a bare edge endpoint only when one candidate has evidence.
+
+        Scala parenless reads bind by declared type; unbound ones are deleted.
+        """
         if endpoint == "target_qualified":
             raw_key = "bare_call_target"
             endpoint_column = "target_qualified"
@@ -4562,7 +4578,10 @@ class GraphStore:
                     edge_extra = {}
                 if not isinstance(edge_extra, dict):
                     edge_extra = {}
-                if edge_extra.get("call_syntax") == "parenless" and "::" not in edge[endpoint]:
+                if (
+                    edge_extra.get(CALL_SYNTAX_KEY) == CALL_SYNTAX_PARENLESS
+                    and "::" not in edge[endpoint]
+                ):
                     unbound_reads.add(edge["id"])
                 if raw_key not in edge_extra and (
                     "ambiguous_targets" in edge_extra
@@ -4605,13 +4624,12 @@ class GraphStore:
                     go_receiver, candidates, parent_lookup, language_lookup, go_types,
                 )
             class_backed: tuple[list[str], str | None] | None
-            if edge_extra.get("call_syntax") == "parenless":
-                # Only a parameterless ``def`` of the declared type, imported or not.
+            is_read = edge_extra.get(CALL_SYNTAX_KEY) == CALL_SYNTAX_PARENLESS
+            if is_read:
                 receiver_type = edge_extra.get("receiver_type")
                 class_backed = [
                     qualified for qualified, _ in candidates
-                    if receiver_type
-                    and qualified in parameterless
+                    if receiver_type and qualified in parameterless
                     and _same_owner(parent_lookup[qualified], receiver_type)
                 ], None
             else:
@@ -4722,7 +4740,7 @@ class GraphStore:
                 desired_extra[INHERITED_THROUGH_KEY] = inherited_through
             else:
                 desired_extra.pop(INHERITED_THROUGH_KEY, None)
-            if edge_extra.get("call_syntax") == "parenless":
+            if is_read:
                 if len(supported) != 1:
                     unbound_reads.add(edge["id"])
                     continue
@@ -4811,8 +4829,8 @@ class GraphStore:
             except BaseException:
                 conn.rollback()
                 raise
-        if unbound_reads:
-            self._invalidate_cache()
+        if updates or unbound_reads:
+            self._drop_networkx_cache()
         if resolved:
             endpoint_label = (
                 "sources" if endpoint == "source_qualified" else "targets"

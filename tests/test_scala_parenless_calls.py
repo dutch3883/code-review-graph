@@ -4,8 +4,11 @@
 as a member access, so it used to leave no CALLS edge and ``callers_of`` came back
 empty. A member access is a call only when the receiver's declared type has a ``def``
 of that name with no parameter list.
+
+From dutch3883/code-review-graph#1.
 """
 
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -218,24 +221,272 @@ def test_a_field_read_does_not_replace_a_call_on_the_same_line(line):
         _parse(f"class Service(cache: Cache, other: Cache) {{ def load = {line} }}"), "fetch",
     )
 
-    assert [edge.extra.get("call_syntax") for edge in calls] == [None]
+    assert sorted(str(edge.extra.get("call_syntax")) for edge in calls) == ["None", "parenless"]
 
 
-def test_parenthesised_calls_are_extracted_as_before():
+@pytest.mark.parametrize("body", [
+    "def run(api: Api, xs: List[Int]) = xs.map(api => api.ensureConfigured)",
+    "def run(api: Api) = make().map((api: Other) => api.ensureConfigured)",
+    "def run(api: Api) = make().map { case (api, n) => api.ensureConfigured }",
+    "def run(api: Api) = x match { case Some(api) => api.ensureConfigured }",
+    "def run(api: Api) = x match { case api: Other => api.ensureConfigured }",
+    "def run(api: Api) = for { api <- find(1) } yield api.ensureConfigured",
+    "def run(api: Api) = for { x <- xs; api = x } yield api.ensureConfigured",
+    "def run(api: Api) = { val (api, n) = make(); api.ensureConfigured }",
+    "def run(api: Api) = { val api, other = make(); api.ensureConfigured }",
+])
+def test_an_inner_name_hides_the_outer_typed_name(tmp_path, body):
+    _build(tmp_path, {"app/Api.scala": _API, "app/S.scala": f"class S {{ {body} }}"})
+
+    assert _parenless_edges(tmp_path) == []
+
+
+@pytest.mark.parametrize("body", [
+    "def run = for { x <- api.ensureConfigured; api <- find(x) } yield api",
+    "def run = { make().map(api => api); api.ensureConfigured }",
+    "def run = make().map { case (a, b) => api.ensureConfigured }",
+])
+def test_an_inner_name_hides_nothing_outside_its_scope(tmp_path, body):
+    _build(tmp_path, {
+        "app/Api.scala": _API, "app/S.scala": f"class S(api: Api) {{ {body} }}",
+    })
+
+    assert _parenless_edges(tmp_path) == [("S.run", "Api.scala::Api.ensureConfigured")]
+
+
+def test_an_enclosing_local_wins_over_a_field_in_a_nested_def(tmp_path):
+    _build(tmp_path, {
+        "app/Api.scala": _API,
+        "app/S.scala": """\
+class S(api: Api) {
+  def run = {
+    val api: Other = make()
+    def inner = api.ensureConfigured
+    inner
+  }
+}
+""",
+    })
+
+    assert _parenless_edges(tmp_path) == []
+
+
+def test_an_unproven_read_is_no_caller_before_postprocessing(tmp_path):
+    (tmp_path / ".git").mkdir()
+    user = "class User { def id(x: Int): Int = x }"
+    (tmp_path / "User.scala").write_text(user, encoding="utf-8")
+    test = "class ReportTest { def test_print(user: User) = user.id }"
+    (tmp_path / "ReportTest.scala").write_text(test, encoding="utf-8")
+    built = build_or_update_graph(
+        full_rebuild=True, repo_root=str(tmp_path), postprocess="none",
+    )
+    assert built["status"] == "ok"
+
+    assert _callers(tmp_path, "User.scala", "User.id") == set()
+    target = f"{(tmp_path.resolve() / 'User.scala').as_posix()}::User.id"
+    assert query_graph("tests_for", target, repo_root=str(tmp_path))["results"] == []
+
+
+@pytest.mark.parametrize("line", [
+    "cache.fetch(1).flatMap(other.fetch)",
+    "other.fetch.flatMap(cache.fetch(1))",
+])
+def test_a_read_and_a_call_on_one_line_are_both_stored(tmp_path, line):
+    _build(tmp_path, {
+        "app/Cache.scala": "trait Cache { def fetch: Int }",
+        "app/S.scala": f"class S(cache: Cache, other: Cache) {{ def load = {line} }}",
+    })
+
+    with GraphStore(get_db_path(tmp_path)) as store:
+        stored = [
+            edge.extra.get("call_syntax") for edge in store.get_all_edges()
+            if edge.kind == "CALLS" and edge.target_qualified.endswith("fetch")
+        ]
+    assert sorted(map(str, stored)) == ["None", "parenless"]
+
+
+def test_two_reads_of_one_name_on_one_line_keep_their_own_types(tmp_path):
+    _build(tmp_path, {
+        "app/A.scala": "trait A { def run: Int }",
+        "app/B.scala": "trait B { def run: Int }",
+        "app/S.scala": "class S(a: A, b: B) { def go = a.run + b.run }",
+    })
+
+    assert _parenless_edges(tmp_path) == [
+        ("S.go", "A.scala::A.run"), ("S.go", "B.scala::B.run"),
+    ]
+
+
+def test_two_scopes_on_one_line_do_not_share_a_type(tmp_path):
+    _build(tmp_path, {
+        "app/A.scala": "trait A { def run: Int }",
+        "app/B.scala": "trait B { def run: Int }",
+        "app/S.scala": "class S { def f(x: A) = x.run; def g(x: B) = x.run }",
+    })
+
+    assert _parenless_edges(tmp_path) == [
+        ("S.f", "A.scala::A.run"), ("S.g", "B.scala::B.run"),
+    ]
+
+
+def test_only_a_scala_def_answers_a_scala_read(tmp_path):
+    _build(tmp_path, {
+        "app/api.rb": "class Api\n  def ping\n  end\nend\n",
+        "app/S.scala": "class S(api: Api) { def go = api.ping }",
+    })
+
+    assert _parenless_edges(tmp_path) == []
+
+
+def test_known_limit_an_inherited_def_is_not_bound(tmp_path):
+    """Scala imports resolve to no file, so the parent of a type is unknown."""
+    _build(tmp_path, {
+        "app/Api.scala": _API,
+        "app/ApiLive.scala": "import app.Api\nclass ApiLive extends Api",
+        "app/S.scala": "class S(api: ApiLive) { def run = api.ensureConfigured }",
+    })
+
+    assert _parenless_edges(tmp_path) == []
+
+
+def test_a_generic_receiver_type_binds_to_its_class(tmp_path):
+    _build(tmp_path, {
+        "app/Service.scala": "trait Service[F] { def ping: F }",
+        "app/S.scala": "class S[F](api: Service[F]) { def run = api.ping }",
+    })
+
+    assert _parenless_edges(tmp_path) == [("S.run", "Service.scala::Service.ping")]
+
+
+def test_a_read_in_a_test_is_coverage_only_when_bound(tmp_path):
+    _build(tmp_path, {
+        "app/Api.scala": _API,
+        "app/User.scala": "case class User(id: Int)",
+        "app/ApiTest.scala": """\
+class ApiTest(api: Api, user: User) {
+  def test_configured = api.ensureConfigured
+  def test_id = user.id
+}
+""",
+    })
+
+    with GraphStore(get_db_path(tmp_path)) as store:
+        assert [
+            (
+                edge.source_qualified.rsplit("/", 1)[-1],
+                edge.target_qualified.rsplit("::", 1)[-1],
+            )
+            for edge in store.get_all_edges()
+            if edge.kind == "TESTED_BY" and edge.extra.get("call_syntax") == "parenless"
+        ] == [("Api.scala::Api.ensureConfigured", "ApiTest.test_configured")]
+
+
+def _git(root: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+        cwd=root, check=True, capture_output=True,
+    )
+
+
+def _build_then_change(root: Path, files: dict[str, str], changed: str, text: str) -> None:
+    for rel, content in files.items():
+        (root / rel).write_text(content, encoding="utf-8")
+    _git(root, "init", "-q")
+    _git(root, "add", ".")
+    _git(root, "commit", "-qm", "init")
+    assert build_or_update_graph(full_rebuild=True, repo_root=str(root))["status"] == "ok"
+    (root / changed).write_text(text, encoding="utf-8")
+    assert build_or_update_graph(repo_root=str(root), base="HEAD")["status"] == "ok"
+
+
+@pytest.mark.parametrize("changed_def", [
+    "trait Api { def ensureConfigured(force: Boolean): Task[Unit] }",
+    "trait Api",
+])
+def test_an_update_of_the_declaring_file_alone_drops_the_edge(tmp_path, changed_def):
+    _build_then_change(
+        tmp_path, {"Api.scala": _API, "Service.scala": _SERVICE}, "Api.scala", changed_def,
+    )
+
+    assert _parenless_edges(tmp_path) == []
+
+
+def test_known_limit_a_def_added_later_waits_for_the_caller_to_be_reparsed(tmp_path):
+    _build_then_change(
+        tmp_path, {"Api.scala": "trait Api", "Service.scala": _SERVICE}, "Api.scala", _API,
+    )
+
+    assert _parenless_edges(tmp_path) == []
+
+
+def _sample_calls(edges) -> list[tuple[str, str, int, dict]]:
+    return sorted(
+        (
+            (
+                edge[0].rsplit("::", 1)[-1].rsplit("/", 1)[-1],
+                edge[1].rsplit("::", 1)[-1],
+                edge[2],
+                edge[3],
+            )
+            for edge in edges
+            if edge[3].get("call_syntax") != "parenless"
+        ),
+        key=lambda row: (row[0], row[2], row[1]),
+    )
+
+
+_SAMPLE_CALLS = [
+    ("InMemoryRepo.findById", "get", 18, {}),
+    ("InMemoryRepo.save", "put", 21, {}),
+    ("InMemoryRepo.save", "println", 22, {}),
+    ("UserService.apply", "UserService", 34, {}),
+    ("UserService.createUser", "User", 26, {}),
+    ("UserService.createUser", "Repository.save", 27, {}),
+    ("UserService.getUser", "Repository.findById", 31, {}),
+    ("sample.scala", "HashMap", 15, {}),
+]
+
+
+def _ambiguous_apply(root: Path) -> dict:
+    target = f"{(root.resolve() / 'sample.scala').as_posix()}::UserService"
+    return {
+        "ambiguous_targets": [target, f"{target}:S3ffb52eb0d7a"],
+        "ambiguous_target_count": 2,
+        "ambiguous_targets_truncated": False,
+        "collision_endpoint": target,
+        "confidence": 0.4,
+        "confidence_tier": "AMBIGUOUS",
+    }
+
+
+def test_parenthesised_calls_are_extracted_as_before(tmp_path):
     fixture = Path(__file__).parent / "fixtures" / "sample.scala"
     _, edges = CodeParser().parse_file(fixture)
+    parsed = _sample_calls(
+        (e.source, e.target, e.line, e.extra) for e in edges if e.kind == "CALLS"
+    )
+    _build(tmp_path, {"sample.scala": fixture.read_text(encoding="utf-8")})
+    with GraphStore(get_db_path(tmp_path)) as store:
+        stored = _sample_calls(
+            (e.source_qualified, e.target_qualified, e.line, e.extra)
+            for e in store.get_all_edges() if e.kind == "CALLS"
+        )
 
-    assert sorted(
-        (edge.source.rsplit("::", 1)[-1], edge.target.rsplit("::", 1)[-1], edge.line)
-        for edge in edges
-        if edge.kind == "CALLS" and edge.extra.get("call_syntax") != "parenless"
-    ) == [
-        (fixture.as_posix(), "HashMap", 15),
-        ("InMemoryRepo.findById", "get", 18),
-        ("InMemoryRepo.save", "println", 22),
-        ("InMemoryRepo.save", "put", 21),
-        ("UserService.apply", "UserService", 34),
-        ("UserService.createUser", "Repository.save", 27),
-        ("UserService.createUser", "User", 26),
-        ("UserService.getUser", "Repository.findById", 31),
+    assert parsed == _SAMPLE_CALLS
+    assert stored == [
+        (source, target, line, _ambiguous_apply(tmp_path) if line == 34 else extra)
+        for source, target, line, extra in _SAMPLE_CALLS
     ]
+
+
+def test_a_wildcard_parameter_binds_no_name(tmp_path):
+    _build(tmp_path, {
+        "app/Api.scala": _API,
+        "app/S.scala": """\
+class S(api: Api) {
+  def run = xs.map((_) => api.ensureConfigured)
+}
+""",
+    })
+
+    assert _parenless_edges(tmp_path) == [("S.run", "Api.scala::Api.ensureConfigured")]

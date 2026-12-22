@@ -5,10 +5,17 @@
 ### Fixed
 
 - Scala calls written without parentheses, such as `api.ensureConfigured`, now count as
-  calls, so `callers_of` lists them. The receiver must have a declared type in scope, and
-  that type must declare a `def` of that name with no parameter list; every other member
-  read is left out. After an update, a call in an unchanged file to a newly added `def`
-  shows up once that file changes or the graph is rebuilt.
+  calls, so `callers_of` lists them and a test that reads one covers it. A read counts
+  only when its receiver is a plain name with a declared type in scope, and that type
+  itself declares a `def` of that name with no parameter list. Every other member read is
+  left out: untyped, chained (`a.b.c`), `this.x`, object (`Config.x`) and wrapped
+  (`Option[Api]`) receivers, type aliases, and a `def` the type only inherits. The type is
+  matched by its simple name, so two types with one name that both declare the `def` leave
+  the read out, and a type from outside the graph can be taken for a same-named one inside
+  it. A graph built before this change needs one full `code-review-graph build` to gain
+  these calls. After an incremental update, a read in an unchanged file is looked at again
+  only when that file is parsed again: this applies to a `def` added later, `def x()`
+  changed to `def x`, `val x` changed to `def x`, and a receiver's type added or renamed.
 
 ### Changed
 

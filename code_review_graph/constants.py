@@ -484,3 +484,7 @@ QUERY_PATTERNS = {
     "file_summary": "Get a summary of all nodes in a file",
     "path_to": "Find how a given symbol or file reaches another",
 }
+
+# How a CALLS edge was written, when that limits what may answer it.
+CALL_SYNTAX_KEY = "call_syntax"
+CALL_SYNTAX_PARENLESS = "parenless"
