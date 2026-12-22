@@ -484,3 +484,10 @@ QUERY_PATTERNS = {
     "file_summary": "Get a summary of all nodes in a file",
     "path_to": "Find how a given symbol or file reaches another",
 }
+
+
+def parenless_call_admits(edge_extra: dict, kind: str, params: str | None) -> bool:
+    """A Scala call written without ``()`` can only mean a ``def`` with no parameter list."""
+    return edge_extra.get("call_syntax") != "parenless" or (
+        kind == "Function" and params is None
+    )

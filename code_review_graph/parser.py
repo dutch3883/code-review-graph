@@ -39,6 +39,7 @@ from .constants import (
     IMPORT_SCOPE_PACKAGE,
     IMPORT_SCOPE_TREE,
     normalize_file_path,
+    parenless_call_admits,
     release_os_memory,
 )
 from .custom_languages import CustomLanguage, load_custom_languages
@@ -1805,7 +1806,9 @@ _CALL_TYPES: dict[str, list[str]] = {
         "nullsafe_member_call_expression",
         "object_creation_expression",
     ],
-    "scala": ["call_expression", "instance_expression", "generic_function"],
+    "scala": [
+        "call_expression", "instance_expression", "generic_function", "field_expression",
+    ],
     "solidity": ["call_expression"],
     "lua": ["function_call"],
     "luau": ["function_call"],
@@ -4735,6 +4738,19 @@ class CodeParser:
 
         # Resolve bare call targets to qualified names using same-file definitions
         edges = self._resolve_call_targets(nodes, edges, file_path_str)
+
+        if language == "scala":
+            # Edge storage keys on source, target and line, so a read would overwrite a call.
+            calls = {
+                (e.source, e.target, e.line)
+                for e in edges
+                if e.kind == "CALLS" and e.extra.get("call_syntax") != "parenless"
+            }
+            edges = [
+                e for e in edges
+                if e.extra.get("call_syntax") != "parenless"
+                or (e.source, e.target, e.line) not in calls
+            ]
 
         if language == "java":
             edges = self._qualify_java_same_package_constructors(
@@ -8454,6 +8470,7 @@ class CodeParser:
         symbols: dict[str, list[tuple[str, Optional[str]]]] = {}
         callable_symbols: dict[str, list[tuple[str, Optional[str]]]] = {}
         source_scopes: dict[str, Optional[str]] = {}
+        declarations: dict[str, tuple[str, Optional[str]]] = {}
         for node in nodes:
             if node.kind in ("Function", "Class", "Type", "Test"):
                 bare = node.name
@@ -8467,6 +8484,7 @@ class CodeParser:
                 ):
                     callable_symbols[bare].append(entry)
                 source_scopes[qualified] = node.parent_name
+                declarations[qualified] = (node.kind, node.params)
 
         go_receivers = {
             self._node_qualified(node): node.extra["go_receiver"]
@@ -8505,10 +8523,13 @@ class CodeParser:
 
         def candidate_entries(
             target: str,
-            edge_kind: str,
+            edge: EdgeInfo,
         ) -> list[tuple[str, Optional[str]]]:
-            entries = symbols.get(target, [])
-            if is_cpp and edge_kind == "CALLS":
+            entries = [
+                entry for entry in symbols.get(target, [])
+                if parenless_call_admits(edge.extra, *declarations[entry[0]])
+            ]
+            if is_cpp and edge.kind == "CALLS":
                 return callable_symbols.get(target) or entries
             return entries
 
@@ -8540,7 +8561,7 @@ class CodeParser:
                 and "::" not in edge.target
                 and (not has_receiver or receiver in ("self", "this"))
             ):
-                entries = candidate_entries(edge.target, edge.kind)
+                entries = candidate_entries(edge.target, edge)
                 local = [qualified for qualified, parent in entries if parent == scope]
                 if len(local) == 1:
                     edge = EdgeInfo(
@@ -8573,7 +8594,7 @@ class CodeParser:
                 candidates = [
                     qualified
                     for qualified, parent_scope in candidate_entries(
-                        edge.target, edge.kind,
+                        edge.target, edge,
                     )
                     if parent_scope == source_scopes.get(edge.source)
                 ]
@@ -8618,7 +8639,7 @@ class CodeParser:
             ):
                 receiver_candidates = [
                     qualified
-                    for qualified, _ in candidate_entries(edge.target, edge.kind)
+                    for qualified, _ in candidate_entries(edge.target, edge)
                 ]
                 edge = EdgeInfo(
                     kind=edge.kind,
@@ -8643,7 +8664,7 @@ class CodeParser:
                 explicit_scope, bare_target = edge.target.rsplit("::", 1)
                 global_scope = edge.target.startswith("::")
                 explicit_scope = explicit_scope.lstrip(":").replace("::", ".")
-                scoped_entries = candidate_entries(bare_target, edge.kind)
+                scoped_entries = candidate_entries(bare_target, edge)
                 if explicit_scope:
                     explicit_preferred_scopes: list[str] = []
                     source_scope = source_scopes.get(edge.source)
@@ -8706,7 +8727,7 @@ class CodeParser:
                 and "::" not in edge.target
                 and (not has_receiver or cpp_lexical_receiver)
             ):
-                entries = candidate_entries(edge.target, edge.kind)
+                entries = candidate_entries(edge.target, edge)
                 candidates = [qualified for qualified, _ in entries]
                 if is_cpp and entries:
                     source_scope = source_scopes.get(edge.source)
@@ -18122,6 +18143,16 @@ class CodeParser:
         if language != "python" and _is_in_static_dead_guard(child):
             return True
 
+        if language == "scala" and child.type == "field_expression":
+            parent = child.parent
+            written_as = {
+                "call_expression": "function",
+                "generic_function": "function",
+                "assignment_expression": "left",
+            }.get(parent.type)
+            if written_as and parent.child_by_field_name(written_as) == child:
+                return False
+
         if child.type == "new_expression" and language in ("javascript", "typescript", "tsx"):
             target = self._resolve_js_constructor_target(
                 child, file_path, language, import_map or {}, defined_names or set(),
@@ -18288,6 +18319,9 @@ class CodeParser:
                 if language == "java" and child.type == "method_reference":
                     call_extra["call_syntax"] = "method_reference"
 
+            if language == "scala" and child.type == "field_expression":
+                call_extra["call_syntax"] = "parenless"
+
             if language == "java" and child.type == "method_invocation":
                 self._emit_spring_webflux_endpoint(
                     child,
@@ -18371,7 +18405,12 @@ class CodeParser:
                 target = self._qualify(
                     call_name.rsplit("::", 1)[-1], file_path, enclosing_class,
                 )
-            elif receiver_name or call_extra.get("receiver_form") == "expression":
+            elif (
+                receiver_name
+                or call_extra.get("receiver_form") == "expression"
+                # A member name says nothing about imports or this file's scope.
+                or call_extra.get("call_syntax") == "parenless"
+            ):
                 target = call_name
             else:
                 target = self._resolve_call_target(
@@ -26344,6 +26383,10 @@ class CodeParser:
             return None
 
         first = node.children[0]
+
+        if language == "scala" and node.type == "field_expression":
+            field = node.child_by_field_name("field")
+            return field.text.decode("utf-8", errors="replace") if field else None
 
         if language == "rust" and node.type == "call_expression":
             callee = node.child_by_field_name("function")

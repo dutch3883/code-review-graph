@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Scala calls written without parentheses, such as `api.ensureConfigured`, now
+  count as calls, so `callers_of` lists them. Only a `def` with no parameter
+  list can be their target; other field reads are left out. After an update, a
+  call in an unchanged file to a newly added `def` shows up once that file
+  changes or the graph is rebuilt.
+
 ### Changed
 
 - Python 3.11 or newer is now required. Python 3.10 reached end of life in

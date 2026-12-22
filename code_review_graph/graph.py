@@ -49,6 +49,7 @@ from .constants import (
     MAX_IMPACT_NODES,
     env_int,
     normalize_file_path,
+    parenless_call_admits,
     read_only_requested,
     release_os_memory,
 )
@@ -1354,6 +1355,7 @@ class GraphStore:
             set[str],
             dict[str, str],
             dict[str, dict[str, str]],
+            dict[str, tuple[str, str | None]],
         ] | None = None
         self._cache_lock = threading.Lock()
         self._cache_epoch = 0
@@ -2673,7 +2675,7 @@ class GraphStore:
         # as well as top-level functions.
         input_qns = [qualified_name]
         row = conn.execute(
-            "SELECT kind, file_path, parent_name FROM nodes "
+            "SELECT kind, file_path, parent_name, params FROM nodes "
             "WHERE qualified_name = ?",
             (qualified_name,),
         ).fetchone()
@@ -2694,6 +2696,8 @@ class GraphStore:
                 input_qns.append(symbol["qualified_name"])
         target_file = row["file_path"] if row else ""
         target_parent = row["parent_name"] if row else None
+        target_kind = row["kind"] if row else "Function"
+        target_params = row["params"] if row else None
 
         def _node_dict(qn: str, indirect: bool) -> dict | None:
             row = conn.execute(
@@ -2794,6 +2798,7 @@ class GraphStore:
             if isinstance(tested_by_extra, dict) and not (
                 self._receiver_evidence_admits_candidate(
                     tested_by_extra, qualified_name, target_file, target_parent,
+                    target_kind, target_params,
                 )
             ):
                 continue
@@ -3613,8 +3618,12 @@ class GraphStore:
         qualified_name: str,
         file_path: str,
         parent_name: str | None,
+        kind: str = "Function",
+        params: str | None = None,
     ) -> bool:
         """Row-level form of :meth:`receiver_evidence_admits`."""
+        if not parenless_call_admits(edge_extra, kind, params):
+            return False
         if _go_declared_receiver(edge_extra) is not None:
             # A call on a Go value never reaches a package-level function.
             # Any method may: the declared type can be an alias of another
@@ -3666,6 +3675,7 @@ class GraphStore:
         """
         return cls._receiver_evidence_admits_candidate(
             edge_extra, node.qualified_name, node.file_path, node.parent_name,
+            node.kind, node.params,
         )
 
     def resolve_bare_call_targets(self) -> int:
@@ -3683,6 +3693,24 @@ class GraphStore:
         # context. Fill it fresh here so a write that bypassed the store's
         # invalidation (a resolver using the raw connection) is never missed.
         self._drop_bare_endpoint_context()
+        # A parenless edge no ``def`` without a parameter list can answer is a field read.
+        self._begin_immediate()
+        try:
+            self._conn.execute(
+                "DELETE FROM edges WHERE kind IN ('CALLS', 'TESTED_BY') "
+                "AND json_valid(extra) AND json_extract(extra, '$.call_syntax') = ? "
+                "AND CASE kind WHEN 'CALLS' THEN target_qualified ELSE source_qualified END "
+                "NOT LIKE '%::%' "
+                "AND CASE kind WHEN 'CALLS' THEN target_qualified ELSE source_qualified END "
+                "NOT IN (SELECT name FROM nodes "
+                "WHERE kind = 'Function' AND language = 'scala' AND params IS NULL)",
+                ("parenless",),
+            )
+            self._conn.commit()
+        except BaseException:
+            self._conn.rollback()
+            raise
+        self._invalidate_cache()
         return self._resolve_bare_endpoints("CALLS", "target_qualified")
 
     # -- Target-resolution certainty --------------------------------------
@@ -4387,11 +4415,12 @@ class GraphStore:
         set[str],
         dict[str, str],
         dict[str, dict[str, str]],
+        dict[str, tuple[str, str | None]],
     ]:
         """The node lookups and import evidence bare resolution reads, cached.
 
         (names, owning classes, imported files, ambiguous imports, Ruby nodes,
-        function languages, raw import names). A write drops the cache.
+        function languages, raw import names, declarations). A write drops the cache.
         """
         cached = getattr(self, "_bare_endpoint_context_cache", None)
         if cached is not None:
@@ -4407,14 +4436,17 @@ class GraphStore:
         ruby_nodes: set[str] = set()
         # function -> its language, to read what a receiver-less call means
         language_lookup: dict[str, str] = {}
+        # qualified_name -> (kind, params), what a parenless call can mean
+        declarations: dict[str, tuple[str, str | None]] = {}
         for row in conn.execute(
-            "SELECT name, qualified_name, file_path, parent_name, kind, language "
+            "SELECT name, qualified_name, file_path, parent_name, kind, language, params "
             "FROM nodes WHERE kind IN ('Function', 'Test', 'Class')"
         ).fetchall():
             node_lookup.setdefault(row["name"], []).append(
                 (row["qualified_name"], row["file_path"]),
             )
             parent_lookup[row["qualified_name"]] = row["parent_name"]
+            declarations[row["qualified_name"]] = (row["kind"], row["params"])
             if row["language"] == "ruby":
                 ruby_nodes.add(row["qualified_name"])
             if row["kind"] != "Class":
@@ -4429,6 +4461,7 @@ class GraphStore:
             ruby_nodes,
             language_lookup,
             raw_imports,
+            declarations,
         )
         with self._cache_lock:
             # Publish only if no write invalidated the context meanwhile.
@@ -4486,6 +4519,7 @@ class GraphStore:
             ruby_nodes,
             language_lookup,
             raw_imports,
+            declarations,
         ) = self._get_bare_endpoint_context(conn)
 
         # Stream candidate rows lazily instead of materialising the full set
@@ -4575,6 +4609,10 @@ class GraphStore:
                     candidates = [
                         candidate for candidate in candidates if candidate[0] in ruby_nodes
                     ]
+                candidates = [
+                    candidate for candidate in candidates
+                    if parenless_call_admits(edge_extra, *declarations[candidate[0]])
+                ]
                 if "receiver_binding" in edge_extra:
                     candidates = self._receiver_backed_candidates(
                         candidates, edge_extra, parent_lookup,
