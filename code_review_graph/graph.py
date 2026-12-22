@@ -28,6 +28,8 @@ if TYPE_CHECKING:
 
 from .constants import (
     BFS_ENGINE,
+    CALL_SYNTAX_KEY,
+    CALL_SYNTAX_PARENLESS,
     CALLER_TEST_ROUTE_DEPTH,
     CALLER_TEST_ROUTE_MAX_CALLERS,
     CLAIMED_ENDPOINT_KEY,
@@ -588,6 +590,10 @@ def _edge_import_scope(extra: Optional[str]) -> Optional[str]:
         return None
     scope = payload.get(IMPORT_SCOPE_KEY) if isinstance(payload, dict) else None
     return scope if isinstance(scope, str) else None
+
+
+def _is_parenless_read(edge_extra: dict) -> bool:
+    return edge_extra.get(CALL_SYNTAX_KEY) == CALL_SYNTAX_PARENLESS
 
 
 def _edge_extra_is_unresolved(extra: Optional[str]) -> bool:
@@ -1354,6 +1360,7 @@ class GraphStore:
             set[str],
             dict[str, str],
             dict[str, dict[str, str]],
+            set[str],
         ] | None = None
         self._cache_lock = threading.Lock()
         self._cache_epoch = 0
@@ -1390,6 +1397,12 @@ class GraphStore:
             self._cache_epoch += 1
             self._nxg_cache = None
             self._bare_endpoint_context_cache = None
+
+    def _drop_networkx_cache(self) -> None:
+        """For edge rewrites, which leave the bare-endpoint context valid."""
+        with self._cache_lock:
+            self._cache_epoch += 1
+            self._nxg_cache = None
 
     def shrink_memory(self, clear_nx_cache: bool = True) -> None:
         """Release cached in-memory structures and shrink SQLite page cache."""
@@ -2548,7 +2561,10 @@ class GraphStore:
     def iter_edges_by_target_name(
         self, name: str, kind: str = "CALLS", language: str | None = None,
     ) -> Iterator[GraphEdge]:
-        """Yield exact bare-target edges without materializing all matches."""
+        """Yield exact bare-target edges without materializing all matches.
+
+        A parenless read still under a bare name is not a call, so it is left out.
+        """
         if language:
             languages = _compatible_edge_languages(language)
             placeholders = ", ".join("?" for _ in languages)
@@ -2565,7 +2581,9 @@ class GraphStore:
                 (name, kind),
             )
         for row in rows:
-            yield self._row_to_edge(row)
+            edge = self._row_to_edge(row)
+            if not _is_parenless_read(edge.extra):
+                yield edge
 
     def iter_unbound_inheritance_edges(
         self,
@@ -3615,6 +3633,9 @@ class GraphStore:
         parent_name: str | None,
     ) -> bool:
         """Row-level form of :meth:`receiver_evidence_admits`."""
+        if _is_parenless_read(edge_extra):
+            # Still bare, so no declared type has proved this read is a call.
+            return False
         if _go_declared_receiver(edge_extra) is not None:
             # A call on a Go value never reaches a package-level function.
             # Any method may: the declared type can be an alias of another
@@ -3676,6 +3697,8 @@ class GraphStore:
         is not sufficient evidence: unrelated repositories often contain one
         matching helper by coincidence. The candidate must be in the call-site
         file or in exactly one file imported by that file.
+
+        Scala parenless reads bind by declared type; unbound ones are deleted.
 
         Returns the number of resolved edges.
         """
@@ -4387,11 +4410,12 @@ class GraphStore:
         set[str],
         dict[str, str],
         dict[str, dict[str, str]],
+        set[str],
     ]:
         """The node lookups and import evidence bare resolution reads, cached.
 
         (names, owning classes, imported files, ambiguous imports, Ruby nodes,
-        function languages, raw import names). A write drops the cache.
+        function languages, raw import names, parameterless defs). A write drops the cache.
         """
         cached = getattr(self, "_bare_endpoint_context_cache", None)
         if cached is not None:
@@ -4407,14 +4431,17 @@ class GraphStore:
         ruby_nodes: set[str] = set()
         # function -> its language, to read what a receiver-less call means
         language_lookup: dict[str, str] = {}
+        parameterless: set[str] = set()
         for row in conn.execute(
-            "SELECT name, qualified_name, file_path, parent_name, kind, language "
-            "FROM nodes WHERE kind IN ('Function', 'Test', 'Class')"
+            "SELECT name, qualified_name, file_path, parent_name, kind, language, "
+            "params IS NULL AS no_params FROM nodes WHERE kind IN ('Function', 'Test', 'Class')"
         ).fetchall():
             node_lookup.setdefault(row["name"], []).append(
                 (row["qualified_name"], row["file_path"]),
             )
             parent_lookup[row["qualified_name"]] = row["parent_name"]
+            if row["no_params"] and row["kind"] == "Function" and row["language"] == "scala":
+                parameterless.add(row["qualified_name"])
             if row["language"] == "ruby":
                 ruby_nodes.add(row["qualified_name"])
             if row["kind"] != "Class":
@@ -4429,6 +4456,7 @@ class GraphStore:
             ruby_nodes,
             language_lookup,
             raw_imports,
+            parameterless,
         )
         with self._cache_lock:
             # Publish only if no write invalidated the context meanwhile.
@@ -4437,7 +4465,10 @@ class GraphStore:
         return result
 
     def _resolve_bare_endpoints(self, kind: str, endpoint: str) -> int:
-        """Resolve a bare edge endpoint only when one candidate has evidence."""
+        """Resolve a bare edge endpoint only when one candidate has evidence.
+
+        Scala parenless reads bind by declared type; unbound ones are deleted.
+        """
         if endpoint == "target_qualified":
             raw_key = "bare_call_target"
             endpoint_column = "target_qualified"
@@ -4486,6 +4517,7 @@ class GraphStore:
             ruby_nodes,
             language_lookup,
             raw_imports,
+            parameterless,
         ) = self._get_bare_endpoint_context(conn)
 
         # Stream candidate rows lazily instead of materialising the full set
@@ -4535,6 +4567,8 @@ class GraphStore:
         # Collect every mutation, then apply them in one transaction at the
         # end of the loop (see below).
         updates: list[tuple[str, str, int]] = []
+        # A parenless read that no declared type binds is not a call.
+        unbound_reads: set[int] = set()
         for edge in bare_edges:
             raw_extra = edge["extra"]
             if not raw_extra or raw_extra == "{}":
@@ -4553,6 +4587,11 @@ class GraphStore:
                     edge_extra = {}
                 if not isinstance(edge_extra, dict):
                     edge_extra = {}
+                if (
+                    edge_extra.get(CALL_SYNTAX_KEY) == CALL_SYNTAX_PARENLESS
+                    and "::" not in edge[endpoint]
+                ):
+                    unbound_reads.add(edge["id"])
                 if raw_key not in edge_extra and (
                     "ambiguous_targets" in edge_extra
                     or "unresolved_targets" in edge_extra
@@ -4593,10 +4632,20 @@ class GraphStore:
                 go_own, candidates, go_settled = self._go_receiver_candidates(
                     go_receiver, candidates, parent_lookup, language_lookup, go_types,
                 )
-            class_backed = None if go_own else self._class_backed_candidates(
-                edge_extra, bare_name, caller_class, caller_language, context_file,
-                inheritance,
-            )
+            class_backed: tuple[list[str], str | None] | None
+            is_read = edge_extra.get(CALL_SYNTAX_KEY) == CALL_SYNTAX_PARENLESS
+            if is_read:
+                receiver_type = edge_extra.get("receiver_type")
+                class_backed = [
+                    qualified for qualified, _ in candidates
+                    if receiver_type and qualified in parameterless
+                    and _same_owner(parent_lookup[qualified], receiver_type)
+                ], None
+            else:
+                class_backed = None if go_own else self._class_backed_candidates(
+                    edge_extra, bare_name, caller_class, caller_language, context_file,
+                    inheritance,
+                )
             ambiguity_supported: list[str] = []
             if go_own:
                 supported = go_own
@@ -4700,6 +4749,11 @@ class GraphStore:
                 desired_extra[INHERITED_THROUGH_KEY] = inherited_through
             else:
                 desired_extra.pop(INHERITED_THROUGH_KEY, None)
+            if is_read:
+                if len(supported) != 1:
+                    unbound_reads.add(edge["id"])
+                    continue
+                unbound_reads.discard(edge["id"])
             if len(supported) == 1:
                 desired_endpoint = supported[0]
                 for key in (
@@ -4763,7 +4817,7 @@ class GraphStore:
 
         bare_edges.close()
 
-        if updates:
+        if updates or unbound_reads:
             # Apply every mutation as one prepared statement inside a single
             # transaction. The previous code relied on autocommit
             # (isolation_level=None), so each row became its own WAL commit +
@@ -4777,10 +4831,15 @@ class GraphStore:
                 )
                 for start in range(0, len(updates), _UPDATE_BATCH):
                     conn.executemany(update_sql, updates[start:start + _UPDATE_BATCH])
+                conn.executemany(
+                    "DELETE FROM edges WHERE id = ?", ((i,) for i in unbound_reads),
+                )
                 conn.commit()
             except BaseException:
                 conn.rollback()
                 raise
+        if updates or unbound_reads:
+            self._drop_networkx_cache()
         if resolved:
             endpoint_label = (
                 "sources" if endpoint == "source_qualified" else "targets"
