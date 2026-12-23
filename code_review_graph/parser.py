@@ -4157,6 +4157,15 @@ class _TypedRead(NamedTuple):
     not_a_read: dict[str, str]
 
 
+def _is_js_reexport(node, language: str) -> bool:
+    """``export ... from './x'``: the file depends on ``./x`` like an import does."""
+    return (
+        language in ("javascript", "typescript", "tsx")
+        and node.type == "export_statement"
+        and any(child.type == "from" for child in node.children)
+    )
+
+
 class CodeParser:
     """Parses source files using Tree-sitter and extracts structural information."""
 
@@ -13452,7 +13461,7 @@ class CodeParser:
                 continue
 
             # --- Imports ---
-            if node_type in import_types:
+            if node_type in import_types or _is_js_reexport(child, language):
                 if self._extract_imports(
                     child, language, source, file_path, edges,
                 ):

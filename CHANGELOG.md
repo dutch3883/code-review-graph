@@ -4,6 +4,11 @@
 
 ### Fixed
 
+- JS/TS re-exports (`export * from './x'`, `export { a } from './x'`, `export * as ns
+  from './x'`, `export type { T } from './x'`) now give the re-exporting file an
+  `IMPORTS_FROM` edge to `./x`. A module reached only through a barrel file used to
+  have no importer at all, so `importers_of` answered 0 and `impact` stopped at the
+  module itself instead of following the barrel to the files that use it.
 - Scala calls written without parentheses, such as `api.ensureConfigured`, now count as
   calls, so `callers_of` lists them and a test that reads one covers it. A read counts
   only when its receiver is a plain name with a declared type in scope, that type is one
