@@ -4,6 +4,8 @@
 be bound by name alone: to the first ``refresh`` in the file, or across files to every
 ``refresh`` in the repository, so ``callers_of LazClient.refresh`` listed callers whose
 receiver is a ``ShoClient``.
+
+From dutch3883/code-review-graph#3.
 """
 
 from pathlib import Path
