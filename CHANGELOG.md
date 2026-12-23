@@ -33,6 +33,16 @@
   removed `def`. In a graph built with postprocessing off, reads are not yet checked:
   dead-code detection still counts one as a use of any same-named symbol, and
   `callees_of` lists its bare name.
+- Scala calls with arguments, such as `client.refresh(c)` and `client.fetch[T](c)`, now
+  bind by the declared type of their receiver (a class parameter, a method parameter or a
+  typed `val`/`var`). They used to be bound by name alone: to the first `refresh` in the
+  file, or across files to every `refresh` in the repository, so `callers_of
+  LazClient.refresh` also listed calls on a `ShoClient`. Behaviour change: a call on a
+  plain name with no declared type (`val made = make(); made.refresh(c)`, or a lambda,
+  `case` or `for` name) is no longer bound to a same-named method in its own file; it
+  stays a bare call. Scala call edges now carry `receiver`, and `receiver_type` with
+  `receiver_resolution` when the type is declared, as Kotlin and Java edges do. A graph
+  built before this change needs one full `code-review-graph build`.
 
 ### Changed
 

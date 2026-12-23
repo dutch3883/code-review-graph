@@ -8914,7 +8914,7 @@ class CodeParser:
 
     _TYPED_CALL_LANGUAGES = frozenset({
         "python", "kotlin", "java", "javascript", "typescript", "tsx", "php",
-        "csharp",
+        "csharp", "scala",
     })
     # Member reads that are calls when the receiver's declared type says so.
     _TYPED_READS = {
@@ -8924,7 +8924,6 @@ class CodeParser:
             "assignment_expression": "left",
         }),
     }
-    # Typed for those reads only, so not in the set above.
     _TYPED_BINDING_LANGUAGES = _TYPED_CALL_LANGUAGES | frozenset(_TYPED_READS)
     # Languages whose declared receiver type is kept on the edge even when this
     # file cannot say where the type is declared: a Java class in the same
@@ -18699,6 +18698,13 @@ class CodeParser:
                 receiver.text.decode("utf-8", errors="replace"),
                 method.text.decode("utf-8", errors="replace"),
             )
+
+        # ``client.m[T](c)`` leaves its one edge from the ``generic_function``.
+        if language == "scala" and node.type in ("call_expression", "generic_function"):
+            callee = node.child_by_field_name("function")
+            if callee is None or not self._is_typed_read(callee, language):
+                return None, None
+            return self._get_member_call_receiver_method(callee, language)
 
         if language == "rust" and node.type == "call_expression":
             callee = node.child_by_field_name("function")

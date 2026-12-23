@@ -564,15 +564,21 @@ def _sample_calls(edges) -> list[tuple[str, str, int, dict]]:
     )
 
 
+_REPO_RECEIVER = {
+    "receiver": "repo",
+    "receiver_type": "Repository",
+    "receiver_resolution": "typed_receiver",
+}
+
 _SAMPLE_CALLS = [
-    ("InMemoryRepo.findById", "get", 18, {}),
-    ("InMemoryRepo.save", "put", 21, {}),
+    ("InMemoryRepo.findById", "get", 18, {"receiver": "users"}),
+    ("InMemoryRepo.save", "put", 21, {"receiver": "users"}),
     ("InMemoryRepo.save", "println", 22, {}),
     ("UserService.apply", "UserService", 34, {}),
     ("UserService.createUser", "User", 26, {}),
-    ("UserService.createUser", "Repository.save", 27, {}),
-    ("UserService.getUser", "Repository.findById", 31, {}),
-    ("sample.scala", "HashMap", 15, {}),
+    ("UserService.createUser", "Repository.save", 27, _REPO_RECEIVER),
+    ("UserService.getUser", "Repository.findById", 31, _REPO_RECEIVER),
+    ("sample.scala", "HashMap", 15, {"receiver": "mutable"}),
 ]
 
 

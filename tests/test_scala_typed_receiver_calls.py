@@ -1,0 +1,215 @@
+"""A Scala call with arguments binds by the declared type of its receiver.
+
+``client.refresh(c)`` on a ``client: ShoClient`` calls ``ShoClient.refresh``. It used to
+be bound by name alone: to the first ``refresh`` in the file, or across files to every
+``refresh`` in the repository, so ``callers_of LazClient.refresh`` listed callers whose
+receiver is a ``ShoClient``.
+
+From dutch3883/code-review-graph#3.
+"""
+
+from pathlib import Path
+
+import pytest
+
+from code_review_graph.parser import CodeParser, EdgeInfo
+from code_review_graph.tools.build import build_or_update_graph
+from code_review_graph.tools.query import query_graph
+
+_LAZ = """\
+package app
+
+trait LazClient {
+  def refresh(token: String): String
+  def fetch[T](token: String): T
+}
+"""
+
+_SHO = """\
+package app
+
+trait ShoClient {
+  def refresh(token: String): String
+  def fetch[T](token: String): T
+}
+"""
+
+_SERVICES = """\
+package app
+
+class LazService(client: LazClient) {
+  def oneLine(c: String): String = client.refresh(c)
+  def chained(c: String): String =
+    client
+      .refresh(c)
+  def generic(c: String): String = client.fetch[String](c)
+}
+
+class ShoService(client: ShoClient) {
+  def oneLine(c: String): String = client.refresh(c)
+  def chained(c: String): String =
+    client
+      .refresh(c)
+  def generic(c: String): String = client.fetch[String](c)
+}
+"""
+
+_ONE_FILE = "\n".join(
+    [_LAZ, _SHO.replace("package app\n", ""), _SERVICES.replace("package app\n", "")],
+)
+
+_FILE = "/repo/Main.scala"
+
+
+def _parse(source: str) -> list[EdgeInfo]:
+    _, edges = CodeParser().parse_bytes(Path(_FILE), source.encode())
+    return [edge for edge in edges if edge.kind == "CALLS"]
+
+
+def _calls_from(edges: list[EdgeInfo], caller: str, method: str) -> list[EdgeInfo]:
+    return [
+        edge for edge in edges
+        if edge.source.rsplit("::", 1)[-1] == caller
+        and edge.target.rsplit("::", 1)[-1].rsplit(".", 1)[-1] == method
+    ]
+
+
+def _call_from(edges: list[EdgeInfo], caller: str, method: str) -> EdgeInfo:
+    (edge,) = _calls_from(edges, caller, method)
+    return edge
+
+
+def _build(root: Path, files: dict[str, str]) -> None:
+    (root / ".git").mkdir()
+    for rel, text in files.items():
+        (root / rel).write_text(text, encoding="utf-8")
+    assert build_or_update_graph(full_rebuild=True, repo_root=str(root))["status"] == "ok"
+
+
+def _callers(root: Path, relative: str, symbol: str) -> set[str]:
+    target = f"{(root.resolve() / relative).as_posix()}::{symbol}"
+    result = query_graph("callers_of", target, repo_root=str(root))
+    assert result["status"] == "ok", result
+    return {row["qualified_name"].rsplit("::", 1)[-1] for row in result["results"]}
+
+
+@pytest.mark.parametrize("service, client", [
+    ("LazService", "LazClient"),
+    ("ShoService", "ShoClient"),
+])
+@pytest.mark.parametrize("caller, method", [
+    ("oneLine", "refresh"),
+    ("chained", "refresh"),
+    ("generic", "fetch"),
+])
+def test_same_named_receivers_of_two_classes_bind_to_their_own_types(
+    service, client, caller, method,
+):
+    edge = _call_from(_parse(_ONE_FILE), f"{service}.{caller}", method)
+
+    assert edge.target == f"{_FILE}::{client}.{method}"
+    assert edge.extra["receiver_type"] == client
+
+
+@pytest.mark.parametrize("body", [
+    "def run(other: ShoClient, c: String): String = other.refresh(c)",
+    """def run(c: String): String = {
+    val other: ShoClient = make()
+    other.refresh(c)
+  }""",
+    """def run(c: String): String = {
+    var other: ShoClient = make()
+    other.refresh(c)
+  }""",
+])
+def test_a_method_parameter_or_a_typed_local_gives_the_receiver_type(body):
+    source = f"{_LAZ}\n{_SHO}\nclass Service(client: LazClient) {{\n  {body}\n}}\n"
+
+    assert _call_from(_parse(source), "Service.run", "refresh").target == (
+        f"{_FILE}::ShoClient.refresh"
+    )
+
+
+def test_a_type_declared_in_another_file_is_kept_on_the_edge():
+    edge = _call_from(_parse(_SERVICES), "ShoService.oneLine", "refresh")
+
+    assert edge.target == "refresh"
+    assert edge.extra["receiver_type"] == "ShoClient"
+    assert edge.extra["receiver_resolution"] == "typed_receiver_unresolved"
+
+
+@pytest.mark.parametrize("relative, symbol, service", [
+    ("Laz.scala", "LazClient", "LazService"),
+    ("Sho.scala", "ShoClient", "ShoService"),
+])
+@pytest.mark.parametrize("method, callers", [
+    ("refresh", {"oneLine", "chained"}),
+    ("fetch", {"generic"}),
+])
+def test_callers_of_a_method_are_only_the_calls_on_its_type(
+    tmp_path, relative, symbol, service, method, callers,
+):
+    _build(tmp_path, {"Laz.scala": _LAZ, "Sho.scala": _SHO, "Services.scala": _SERVICES})
+
+    assert _callers(tmp_path, relative, f"{symbol}.{method}") == {
+        f"{service}.{caller}" for caller in callers
+    }
+
+
+@pytest.mark.parametrize("shadowed", [
+    'def shadowed(xs: List[Other]): Unit = xs.foreach(client => client.refresh("a"))',
+    'def shadowed(x: Other): String = x match { case client => client.refresh("a") }',
+    'def shadowed(xs: List[Other]) = for { client <- xs } yield client.refresh("a")',
+])
+def test_an_inner_name_does_not_take_the_outer_names_type(shadowed):
+    edges = _parse(f"""\
+package app
+
+class Service(client: ShoClient) {{
+  def plain: String = client.refresh("a")
+  {shadowed}
+}}
+""")
+
+    assert _call_from(edges, "Service.plain", "refresh").extra["receiver_type"] == "ShoClient"
+    assert "receiver_type" not in _call_from(edges, "Service.shadowed", "refresh").extra
+
+
+@pytest.mark.parametrize("untyped", [
+    """def untyped(c: String): String = {
+    val made = make()
+    made.refresh(c)
+  }""",
+    "def untyped(c: String): String = make().refresh(c)",
+    "def untyped(c: String): String = client.inner.refresh(c)",
+])
+def test_a_receiver_without_a_declared_type_stays_a_bare_call(untyped):
+    edges = _parse(f"""\
+package app
+
+class Service(client: ShoClient) {{
+  def typed(c: String): String = client.refresh(c)
+  {untyped}
+}}
+""")
+
+    assert _call_from(edges, "Service.typed", "refresh").extra["receiver_type"] == "ShoClient"
+    bare = _call_from(edges, "Service.untyped", "refresh")
+    assert bare.target == "refresh"
+    assert "receiver_type" not in bare.extra
+
+
+def test_an_untyped_receiver_is_not_guessed_from_a_same_named_method_in_the_file():
+    edges = _parse(f"""\
+{_LAZ}
+class Service {{
+  def untyped(c: String): String = {{
+    val made = make()
+    made.refresh(c)
+  }}
+}}
+""")
+
+    bare = _call_from(edges, "Service.untyped", "refresh")
+    assert bare.target == "refresh"
+    assert bare.extra == {"receiver": "made"}
