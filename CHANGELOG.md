@@ -4,6 +4,12 @@
 
 ### Fixed
 
+- Scala is now parsed with the current `tree-sitter-scala` grammar (a new dependency)
+  instead of the older one bundled in `tree-sitter-language-pack`. The bundled grammar
+  cannot read Scala 3 code such as a lambda argument whose body starts on the next line
+  (`g(c =>⏎ h(c), 2)`); a class with several of them became one parse error, so its
+  methods lost their class or were dropped, and `callers_of Class.method` answered "not
+  found". Without the package installed, Scala falls back to the bundled grammar.
 - JS/TS re-exports (`export * from './x'`, `export { a } from './x'`, `export * as ns
   from './x'`, `export type { T } from './x'`) now give the re-exporting file an
   `IMPORTS_FROM` edge to `./x`. A module reached only through a barrel file used to
