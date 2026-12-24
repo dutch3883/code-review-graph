@@ -1005,11 +1005,32 @@ def _clear_parser_probe_cache() -> None:
         _PARSER_PROBE_GRAMMAR_LOCKS.clear()
 
 
+# tree-sitter-language-pack below 1.0 bundles a Scala grammar that cannot read Scala 3
+# code such as a lambda argument whose body starts on the next line.
+_CURRENT_GRAMMAR_MODULES = {"scala": "tree_sitter_scala"}
+
+
+def _load_current_grammar_parser(grammar: str):
+    module = _CURRENT_GRAMMAR_MODULES.get(grammar)
+    if module is None:
+        return None
+    try:
+        tree_sitter = importlib.import_module("tree_sitter")
+        language = importlib.import_module(module).language()
+        return tree_sitter.Parser(tree_sitter.Language(language))
+    except _EXPECTED_PARSER_LOAD_ERRORS as exc:
+        logger.debug("current %s grammar unavailable, using the bundled one: %s", grammar, exc)
+        return None
+
+
 def _load_tree_sitter_parser(grammar: str):
     """Load a probed grammar, suppressing only known availability errors."""
     if not _parser_load_probe_succeeds(grammar):
         return None
     try:
+        current = _load_current_grammar_parser(grammar)
+        if current is not None:
+            return current
         language_pack = importlib.import_module("tree_sitter_language_pack")
         return language_pack.get_parser(grammar)  # type: ignore[attr-defined]
     except _EXPECTED_PARSER_LOAD_ERRORS as exc:
