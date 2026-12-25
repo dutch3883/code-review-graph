@@ -661,6 +661,24 @@ _UNTYPED_RECEIVER_LANGUAGES = frozenset({"rust"})
 _GO_LOCAL_RESULT_RE = re.compile(r"\*?\s*([^\W\d]\w*)(?:\[.*\])?")
 
 
+def _go_written_result(row: Optional[sqlite3.Row], position: Optional[int]) -> str:
+    """The result a Go function node declares at *position*, as written.
+
+    ``None`` reads the single result of a one-result function, a position
+    reads ``go_results`` of a function with several. A graph built before
+    ``go_results`` was recorded has none, and the answer is empty.
+    """
+    if row is None:
+        return ""
+    if position is None:
+        return (row["return_type"] or "").strip()
+    results = _load_collision_extra(row["extra"]).get("go_results")
+    if not isinstance(results, list) or not 0 <= position < len(results):
+        return ""
+    written = results[position]
+    return written.strip() if isinstance(written, str) else ""
+
+
 def _directory_of(file_path: str) -> str:
     """The directory part of a stored, forward-slash file path."""
     return file_path.rpartition("/")[0]
@@ -3455,13 +3473,14 @@ class GraphStore:
     @staticmethod
     def _go_receiver_type(
         edge_extra: dict,
-        result_type: Callable[[str, str], Optional[str]],
+        result_type: Callable[[str, str, Optional[int]], Optional[str]],
     ) -> Optional[tuple[str, str]]:
         """``(type, package directory)`` a Go call's receiver holds, if known.
 
         Either the type the source declares (``c *web.Context``), or the
         result the one package-level function the value came from declares
-        (``e := web.New()`` with ``func New() *Echo``). See: #1262
+        (``e := web.New()`` with ``func New() *Echo``), at the name's position
+        when it declares several (``c, err := web.Open()``). See: #1262
         """
         declared = _go_declared_receiver(edge_extra)
         if declared is not None:
@@ -3473,7 +3492,10 @@ class GraphStore:
             and isinstance(package_dir, str)
         ):
             return None
-        type_name = result_type(function_name, package_dir)
+        position = edge_extra.get("receiver_call_result")
+        type_name = result_type(
+            function_name, package_dir, position if isinstance(position, int) else None,
+        )
         return (type_name, package_dir) if type_name else None
 
     @staticmethod
@@ -4530,7 +4552,7 @@ class GraphStore:
             "source_qualified" if endpoint == "target_qualified" else "target_qualified"
         )
 
-        go_results: dict[tuple[str, str], Optional[str]] = {}
+        go_results: dict[tuple[str, str, Optional[int]], Optional[str]] = {}
         go_type_index: list[_GoTypes] = []
 
         def go_types() -> _GoTypes:
@@ -4539,9 +4561,15 @@ class GraphStore:
                 go_type_index.append(_GoTypes(conn))
             return go_type_index[0]
 
-        def go_result_type(function_name: str, package_dir: str) -> Optional[str]:
-            """The type the one package-level Go function so named returns."""
-            key = (function_name, package_dir)
+        def go_result_type(
+            function_name: str, package_dir: str, position: Optional[int] = None,
+        ) -> Optional[str]:
+            """The type the one package-level Go function so named returns.
+
+            *position* picks one of several results; ``None`` reads the
+            single result.
+            """
+            key = (function_name, package_dir, position)
             if key not in go_results:
                 functions = [
                     qualified
@@ -4553,11 +4581,11 @@ class GraphStore:
                 type_name: Optional[str] = None
                 if len(functions) == 1:
                     row = conn.execute(
-                        "SELECT return_type FROM nodes "
+                        "SELECT return_type, extra FROM nodes "
                         "WHERE qualified_name = ? AND kind = 'Function'",
                         (functions[0],),
                     ).fetchone()
-                    written = (row["return_type"] or "").strip() if row else ""
+                    written = _go_written_result(row, position)
                     match = _GO_LOCAL_RESULT_RE.fullmatch(written)
                     type_name = match.group(1) if match else None
                 go_results[key] = type_name
@@ -4715,18 +4743,30 @@ class GraphStore:
                     edge_extra,
                     caller_language or ("go" if context_file.endswith(".go") else ""),
                 ):
-                    same_file = {
+                    own_package = {
                         qualified
                         for qualified, candidate_file in candidates
-                        if candidate_file == context_file
+                        if _directory_of(candidate_file) == _directory_of(context_file)
                     }
-                    if same_file.issuperset(supported):
+                    if any(parent_lookup.get(qualified) for qualified in supported):
+                        # A Go package is a directory: a method in any of its
+                        # files answers ``c.Close()`` as well as one from an
+                        # import does.
+                        supported = supported + [
+                            qualified
+                            for qualified, _ in candidates
+                            if qualified in own_package
+                            and qualified not in supported
+                            and parent_lookup.get(qualified)
+                            and language_lookup.get(qualified) == "go"
+                        ]
+                    if own_package.issuperset(supported):
                         # ``c.Close()`` calls ``Close`` on whatever ``c`` is.
-                        # A method in the caller's file may belong to any
+                        # A method in the caller's package may belong to any
                         # other type, and a Go call cannot name its own
-                        # package, so the file alone is no evidence. Next to
-                        # a candidate from an import the name stays
-                        # ambiguous, as before. See: #1260
+                        # package, so the package alone is no evidence. Next
+                        # to a candidate from an import the name stays
+                        # ambiguous. See: #1260
                         supported = []
                 ambiguous_files = ambiguous_import_targets.get(context_file, set())
                 ambiguity_supported = [

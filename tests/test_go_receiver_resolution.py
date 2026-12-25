@@ -446,6 +446,8 @@ _GO_REPO_FILES = {
         "type Echo struct{}\n"
         "func New() *Echo { return &Echo{} }\n"
         "func (e *Echo) NewContext() *Context { return nil }\n"
+        "func Open() (*Echo, error) { return &Echo{}, nil }\n"
+        "func Pair() (*Context, *Echo) { return nil, nil }\n"
     ),
 }
 
@@ -527,6 +529,44 @@ class TestDeclaredReceiverTypes:
         assert edge.extra["receiver_call"] == "New"
         assert edge.extra["receiver_call_package_dir"] == self._web(repo)
         assert "receiver_type" not in edge.extra
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "func H() {\n\te, err := web.Open()\n\t_ = err\n\te.NewContext()\n}\n",
+            "func H() {\n\te, _ := web.Open()\n\te.NewContext()\n}\n",
+            "func H() {\n\tvar e, err = web.Open()\n\t_ = err\n\te.NewContext()\n}\n",
+            "func H() {\n\tif e, err := web.Open(); err == nil {\n\t\te.NewContext()\n\t}\n}\n",
+            (
+                "func H() {\n\te, err := web.Open()\n\te, err = web.Open()\n"
+                "\t_ = err\n\te.NewContext()\n}\n"
+            ),
+        ],
+        ids=["short-var", "blank", "var", "if-init", "reassigned"],
+    )
+    def test_multi_value_assignment_records_the_function_and_position(self, repo, body):
+        calls = self._calls(repo, body)
+        (edge,) = [edge for edge in calls if edge.target == "NewContext"]
+        assert edge.extra["receiver_call"] == "Open"
+        assert edge.extra["receiver_call_package_dir"] == self._web(repo)
+        assert edge.extra["receiver_call_result"] == 0
+        assert "receiver_type" not in edge.extra
+
+    def test_each_name_records_its_own_result_position(self, repo):
+        calls = self._calls(
+            repo,
+            "func H() {\n\tc, e := web.Pair()\n\tc.String()\n\te.NewContext()\n}\n",
+        )
+        positions = {
+            edge.target: edge.extra["receiver_call_result"]
+            for edge in calls if edge.target in ("String", "NewContext")
+        }
+        assert positions == {"String": 0, "NewContext": 1}
+
+    def test_single_value_assignment_records_no_result_position(self, repo):
+        calls = self._calls(repo, "func H() {\n\te := web.New()\n\te.NewContext()\n}\n")
+        (edge,) = [edge for edge in calls if edge.target == "NewContext"]
+        assert "receiver_call_result" not in edge.extra
 
     def test_standard_library_type_records_nothing(self, repo):
         (edge,) = self._calls(
@@ -634,6 +674,27 @@ class TestDeclaredReceiverTypes:
         assert functions["Make"].return_type is None
         assert functions["Named"].return_type == "*A"
         assert functions["Pair"].return_type is None
+
+    def test_several_results_are_recorded_by_position(self):
+        nodes, _ = _parse(
+            "package edge\n"
+            "type A struct{}\n"
+            "type V struct{}\n"
+            "func Make() (*A, error) { return nil, nil }\n"
+            "func Named() (a *A) { return nil }\n"
+            "func Pair() (a, b *A) { return nil, nil }\n"
+            "func Mixed() (a, b *A, err error) { return nil, nil, nil }\n"
+            "func Both[V any](v V) (V, *A) { return v, nil }\n"
+            "func (a *A) Split() (*A, V) { return nil, V{} }\n"
+        )
+        functions = {node.name: node for node in nodes if node.kind == "Function"}
+        assert functions["Make"].extra["go_results"] == ["*A", "error"]
+        assert "go_results" not in functions["Named"].extra
+        assert functions["Pair"].extra["go_results"] == ["*A", "*A"]
+        assert functions["Mixed"].extra["go_results"] == ["*A", "*A", "error"]
+        # ``V`` is whatever the caller passes, not the package's own ``V``.
+        assert functions["Both"].extra["go_results"] == [None, "*A"]
+        assert functions["Split"].extra["go_results"] == ["*A", "V"]
 
 
 class TestGoTypeShapes:

@@ -17961,6 +17961,10 @@ class CodeParser:
             method_extra["csharp_static"] = any(
                 c.type == "modifier" and c.text == b"static" for c in child.children
             )
+        if language == "go":
+            go_results = self._get_go_results(child)
+            if len(go_results) > 1:
+                method_extra["go_results"] = go_results
         go_receiver_bindings = None
         if language == "go" and child.type == "method_declaration":
             receiver_name = self._get_go_receiver_name(child)
@@ -25041,7 +25045,7 @@ class CodeParser:
 
     def _collect_go_typed_receivers(
         self, root, file_path: str, edges: list[EdgeInfo],
-    ) -> dict[tuple[int, str, str], Optional[dict[str, str]]]:
+    ) -> dict[tuple[int, str, str], Optional[dict[str, str | int]]]:
         """What each Go method call's receiver is declared as, by call site.
 
         Keyed by ``(line, receiver, method)``, as the call extractor writes
@@ -25050,15 +25054,16 @@ class CodeParser:
         ``var``, ``&T{}``, ``T{}``, ``new(T)``, ``x.(T)``), or
         ``receiver_call`` with ``receiver_call_package_dir`` when the value
         comes from a package-level function, whose declared result the graph
-        reads. ``None`` when nothing is known, or when two calls with the
-        same key disagree.
+        reads, plus ``receiver_call_result`` with the name's position when
+        the function gives several (``c, err := web.Open()``). ``None`` when
+        nothing is known, or when two calls with the same key disagree.
 
         A type from outside the repository (the standard library, a module
         that is not vendored) gets nothing, and neither does an unqualified
         name in a file with a dot import. A function with no such call among
         *edges* is not read.
         """
-        found: dict[tuple[int, str, str], Optional[dict[str, str]]] = {}
+        found: dict[tuple[int, str, str], Optional[dict[str, str | int]]] = {}
         call_lines = sorted({edge.line for edge in edges if self._go_stampable(edge)})
         if not call_lines:
             return found
@@ -25077,10 +25082,10 @@ class CodeParser:
         # scope notes how long ``undo`` is; leaving it puts back every name
         # bound since. Copying the table for each scope instead made a file
         # with many package-level names slow.
-        env: dict[str, Optional[dict[str, str]]] = {}
-        undo: list[tuple[str, bool, Optional[dict[str, str]]]] = []
+        env: dict[str, Optional[dict[str, str | int]]] = {}
+        undo: list[tuple[str, bool, Optional[dict[str, str | int]]]] = []
 
-        def assign(name: str, binding: Optional[dict[str, str]]) -> None:
+        def assign(name: str, binding: Optional[dict[str, str | int]]) -> None:
             undo.append((name, name in env, env.get(name)))
             env[name] = binding
 
@@ -25105,7 +25110,7 @@ class CodeParser:
 
         def type_binding(
             reference: Optional[tuple[Optional[str], str]],
-        ) -> Optional[dict[str, str]]:
+        ) -> Optional[dict[str, str | int]]:
             if reference is None:
                 return None
             qualifier, name = reference
@@ -25127,7 +25132,7 @@ class CodeParser:
                 "receiver_package_dir": directory,
             }
 
-        def call_binding(call) -> Optional[dict[str, str]]:
+        def call_binding(call) -> Optional[dict[str, str | int]]:
             function = call.child_by_field_name("function")
             if function is None:
                 return None
@@ -25174,7 +25179,7 @@ class CodeParser:
                 }
             return None
 
-        def value_binding(value) -> Optional[dict[str, str]]:
+        def value_binding(value) -> Optional[dict[str, str | int]]:
             while (
                 value.type == "parenthesized_expression"
                 and len(value.named_children) == 1
@@ -25210,6 +25215,14 @@ class CodeParser:
             ):
                 # ``c, ok := x.(*T)``: the first name holds a ``*T``.
                 bindings = [value_binding(values[0])] + [None] * len(names)
+            elif len(values) == 1 and values[0].type == "call_expression":
+                produced = call_binding(values[0])
+                bindings = [
+                    {**produced, "receiver_call_result": position}
+                    if produced is not None and "receiver_call" in produced
+                    else None
+                    for position in range(len(names))
+                ]
             else:
                 bindings = [None] * len(names)
             for name, binding in zip(names, bindings):
@@ -25350,7 +25363,7 @@ class CodeParser:
     @staticmethod
     def _apply_go_typed_receivers(
         edges: list[EdgeInfo],
-        bindings: dict[tuple[int, str, str], Optional[dict[str, str]]],
+        bindings: dict[tuple[int, str, str], Optional[dict[str, str | int]]],
     ) -> None:
         """Stamp each Go method call with what its receiver is declared as.
 
@@ -25423,38 +25436,57 @@ class CodeParser:
                 }
 
     @classmethod
+    def _get_go_results(cls, node) -> list[Optional[str]]:
+        """Each result type a Go function declares, in order, as written.
+
+        ``func New() *Echo`` gives ``["*Echo"]`` and ``(a, b *A, err error)``
+        gives ``["*A", "*A", "error"]``. A result that is one of the
+        declaration's own type parameters gives ``None`` in its place:
+        ``func Must[V any](v V) V`` returns whatever ``V`` is, not a package
+        type called ``V``.
+        """
+        result = node.child_by_field_name("result")
+        if result is None:
+            return []
+        if result.type == "parameter_list":
+            declarations = [
+                child for child in result.named_children if child.type != "comment"
+            ]
+            if any(child.type != "parameter_declaration" for child in declarations):
+                return []
+            declared = [
+                (
+                    declaration.child_by_field_name("type"),
+                    max(1, len(declaration.children_by_field_name("name"))),
+                )
+                for declaration in declarations
+            ]
+        else:
+            declared = [(result, 1)]
+        type_parameters = cls._go_type_parameter_names(node)
+        results: list[Optional[str]] = []
+        for type_node, names in declared:
+            named = cls._go_named_type(type_node) if type_node is not None else None
+            is_type_parameter = (
+                named is not None and named[0] is None and named[1] in type_parameters
+            )
+            written = (
+                None if type_node is None or is_type_parameter
+                else type_node.text.decode("utf-8", errors="replace")
+            )
+            results.extend([written] * names)
+        return results
+
+    @classmethod
     def _get_go_single_result(cls, node) -> Optional[str]:
         """The one result type a Go function declares, or ``None``.
 
         ``func New() *Echo`` gives ``*Echo``, and so does ``(e *Echo)``.
         Several results give ``None``, and so does a result that is one of
-        the declaration's own type parameters: ``func Must[V any](v V) V``
-        returns whatever ``V`` is, not a package type called ``V``.
+        the declaration's own type parameters.
         """
-        result = node.child_by_field_name("result")
-        if result is None:
-            return None
-        if result.type == "parameter_list":
-            parameters = [
-                child for child in result.named_children if child.type != "comment"
-            ]
-            if (
-                len(parameters) != 1
-                or parameters[0].type != "parameter_declaration"
-                or len(parameters[0].children_by_field_name("name")) > 1
-            ):
-                return None
-            result = parameters[0].child_by_field_name("type")
-            if result is None:
-                return None
-        named = cls._go_named_type(result)
-        if (
-            named is not None
-            and named[0] is None
-            and named[1] in cls._go_type_parameter_names(node)
-        ):
-            return None
-        return result.text.decode("utf-8", errors="replace")
+        results = cls._get_go_results(node)
+        return results[0] if len(results) == 1 else None
 
     @staticmethod
     def _cpp_scope_join(

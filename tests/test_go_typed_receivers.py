@@ -881,6 +881,37 @@ def test_type_parameter_result_names_no_package_type(tmp_path, value):
         assert "web/web.go::Context.String" in edge["ambiguous"], edge
 
 
+def test_type_parameter_result_of_several_names_no_package_type(tmp_path):
+    _issue_repo(
+        tmp_path,
+        web__util=_GENERIC + "\nfunc Both[V any](v V) (V, error) { return v, nil }\n",
+        mw__use=(
+            "package mw\n"
+            "\n"
+            'import "example.com/demo/web"\n'
+            "\n"
+            "func Use(given *web.Context) error {\n"
+            "\tc, _ := web.Both(given)\n"
+            '\treturn c.String(200, "ok")\n'
+            "}\n"
+        ),
+    )
+    with _store(tmp_path) as store:
+        _build(tmp_path, store)
+        edge = _call(store, tmp_path, "use.go::Use", "String")
+        assert edge["target"] == "String", edge
+        assert "web/web.go::Context.String" in edge["ambiguous"], edge
+
+
+_OPEN = (
+    "package web\n"
+    "\n"
+    "func Open() (*Context, error) { return &Context{}, nil }\n"
+    "\n"
+    "func Serve() (*Echo, *Context) { return nil, nil }\n"
+)
+
+
 @pytest.mark.parametrize(
     "declaration",
     [
@@ -893,15 +924,23 @@ def test_type_parameter_result_names_no_package_type(tmp_path, value):
         "func Use() error {\n\tvar c = &web.Context{}\n",
         "func Use(x any) error {\n\tc, _ := x.(*web.Context)\n",
         "func Use() error {\n\tvar d web.Context\n\tc := d\n",
+        "func Use() error {\n\tc, err := web.Open()\n\t_ = err\n",
+        "func Use() error {\n\tc, _ := web.Open()\n",
+        "func Use() error {\n\tvar c, err = web.Open()\n\t_ = err\n",
+        "func Use() error {\n\tc, err := web.Open()\n\tc, err = web.Open()\n\t_ = err\n",
+        "func Use() error {\n\t_, c := web.Serve()\n",
     ],
     ids=[
         "value-parameter", "var", "var-pointer", "address-of-literal",
         "literal", "new", "var-from-literal", "type-assertion", "copy",
+        "two-results", "two-results-blank", "var-two-results",
+        "two-results-reassigned", "second-result",
     ],
 )
 def test_each_declared_form_binds_to_the_type(tmp_path, declaration):
     _issue_repo(
         tmp_path,
+        web__open=_OPEN,
         mw__use=(
             "package mw\n"
             "\n"
@@ -997,3 +1036,177 @@ def test_name_fallback_admits_only_what_the_receiver_can_hold():
     assert not admits(extra, "/repo/web/a.go::String", "/repo/web/a.go", None)
     # ``Context`` may embed ``Base`` and so have its methods.
     assert admits(extra, "/repo/web/b.go::Base.String", "/repo/web/b.go", "Base")
+
+
+_STORE = (
+    "package store\n"
+    "\n"
+    "type Allowlist struct{}\n"
+    "\n"
+    "func NewAllowlist() (*Allowlist, error) { return &Allowlist{}, nil }\n"
+    "\n"
+    "func (a *Allowlist) Refresh() error { return nil }\n"
+)
+
+_STORE_TEST = (
+    "package store\n"
+    "\n"
+    'import "testing"\n'
+    "\n"
+    "func TestAllowlist(t *testing.T) {\n"
+    "\tlist, err := NewAllowlist()\n"
+    "\t_ = err\n"
+    "\t_ = list.Refresh()\n"
+    "}\n"
+)
+
+_SHOP = (
+    "package shop\n"
+    "\n"
+    'import "example.com/demo/store"\n'
+    "\n"
+    "type Client struct{ allowed *store.Allowlist }\n"
+    "\n"
+    "func NewClient() (*Client, error) { return &Client{}, nil }\n"
+    "\n"
+    "func (c *Client) Refresh() error { return nil }\n"
+)
+
+_SHOP_TEST = (
+    "package shop\n"
+    "\n"
+    "import (\n"
+    '\t"net/http/httptest"\n'
+    '\t"testing"\n'
+    "\n"
+    '\t"example.com/demo/store"\n'
+    ")\n"
+    "\n"
+    "func newClient(t *testing.T) (*Client, *httptest.Server) { return &Client{}, nil }\n"
+    "\n"
+    "func TestConstructor(t *testing.T) {\n"
+    "\tc, err := NewClient()\n"
+    "\t_ = err\n"
+    "\t_ = c.Refresh()\n"
+    "}\n"
+    "\n"
+    "func TestHelper(t *testing.T) {\n"
+    "\tc, srv := newClient(t)\n"
+    "\t_ = srv\n"
+    "\t_ = c.Refresh()\n"
+    "}\n"
+    "\n"
+    "func TestIfInit(t *testing.T) {\n"
+    "\tif c, err := NewClient(); err == nil {\n"
+    "\t\t_ = c.Refresh()\n"
+    "\t}\n"
+    "}\n"
+    "\n"
+    "func TestImported(t *testing.T) {\n"
+    "\tlist, _ := store.NewAllowlist()\n"
+    "\t_ = list.Refresh()\n"
+    "}\n"
+)
+
+
+class TestSameMethodNameInAnImportedPackage:
+    """``c, err := NewClient()`` holds a ``Client``, not the imported ``Allowlist``."""
+
+    @staticmethod
+    def _repo(root: Path) -> None:
+        _write(root, {
+            "go.mod": _GO_MOD,
+            "store/allowlist.go": _STORE,
+            "store/allowlist_test.go": _STORE_TEST,
+            "shop/client.go": _SHOP,
+            "shop/client_test.go": _SHOP_TEST,
+        })
+
+    @pytest.mark.parametrize("test", ["TestConstructor", "TestHelper", "TestIfInit"])
+    def test_call_binds_to_the_callers_own_package_type(self, tmp_path, test):
+        self._repo(tmp_path)
+        with _store(tmp_path) as store:
+            _build(tmp_path, store)
+            _bound(
+                _call(store, tmp_path, f"client_test.go::{test}", "Refresh"),
+                "shop/client.go::Client.Refresh",
+            )
+
+    def test_result_of_an_imported_function_binds_to_the_imported_type(self, tmp_path):
+        self._repo(tmp_path)
+        with _store(tmp_path) as store:
+            _build(tmp_path, store)
+            _bound(
+                _call(store, tmp_path, "client_test.go::TestImported", "Refresh"),
+                "store/allowlist.go::Allowlist.Refresh",
+            )
+
+    def test_method_in_a_sibling_file_of_the_package_is_found(self, tmp_path):
+        self._repo(tmp_path)
+        with _store(tmp_path) as store:
+            _build(tmp_path, store)
+            _bound(
+                _call(store, tmp_path, "allowlist_test.go::TestAllowlist", "Refresh"),
+                "store/allowlist.go::Allowlist.Refresh",
+            )
+
+    def test_callers_of_follow_the_result_type(self, tmp_path):
+        self._repo(tmp_path)
+        with _store(tmp_path) as store:
+            _build(tmp_path, store)
+        root = tmp_path.resolve().as_posix()
+
+        def callers(qualified: str) -> set[str]:
+            result = query_graph("callers_of", qualified, str(tmp_path))
+            return {node["name"] for node in result["results"]}
+
+        assert callers(f"{root}/shop/client.go::Client.Refresh") == {
+            "TestConstructor", "TestHelper", "TestIfInit",
+        }
+        assert callers(f"{root}/store/allowlist.go::Allowlist.Refresh") == {
+            "TestAllowlist", "TestImported",
+        }
+
+    def test_result_count_change_in_the_producer_file_rebinds_the_call(self, tmp_path):
+        self._repo(tmp_path)
+        client = tmp_path / "shop" / "client.go"
+        with _store(tmp_path) as store:
+            _build(tmp_path, store)
+            client.write_text(
+                _SHOP.replace(
+                    "func NewClient() (*Client, error) { return &Client{}, nil }",
+                    "func NewClient() (error, *Client) { return nil, &Client{} }",
+                ),
+                encoding="utf-8",
+            )
+            _update(tmp_path, store, ["shop/client.go"])
+            edge = _call(store, tmp_path, "client_test.go::TestConstructor", "Refresh")
+            assert edge["target"] != "shop/client.go::Client.Refresh", edge
+            assert edge["target"] != "store/allowlist.go::Allowlist.Refresh", edge
+            client.write_text(_SHOP, encoding="utf-8")
+            _update(tmp_path, store, ["shop/client.go"])
+            _bound(
+                _call(store, tmp_path, "client_test.go::TestConstructor", "Refresh"),
+                "shop/client.go::Client.Refresh",
+            )
+
+    def test_graph_built_without_result_lists_reads_as_before(self, tmp_path):
+        self._repo(tmp_path)
+        with _store(tmp_path) as store:
+            _build(tmp_path, store)
+            rows = store._conn.execute(
+                "SELECT id, extra FROM nodes WHERE extra LIKE '%go_results%'",
+            ).fetchall()
+            assert rows
+            for node_id, extra in rows:
+                payload = json.loads(extra)
+                del payload["go_results"]
+                store._conn.execute(
+                    "UPDATE nodes SET extra = ? WHERE id = ?",
+                    (json.dumps(payload), node_id),
+                )
+            store._conn.commit()
+            _update(tmp_path, store, ["shop/client_test.go"])
+            edge = _call(store, tmp_path, "client_test.go::TestHelper", "Refresh")
+            assert edge["target"] == "Refresh", edge
+            assert edge["tier"] == "AMBIGUOUS", edge
