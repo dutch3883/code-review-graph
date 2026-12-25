@@ -4,6 +4,16 @@
 
 ### Fixed
 
+- Go: a local bound from a call that returns several values (`c, err := NewClient()`,
+  `c, _ := newClient(t)`, `var c, err = NewClient()`, `if c, err := NewClient(); ...`)
+  now takes the type the function declares at that position, so `c.Refresh()` binds to
+  `Client.Refresh`. It used to bind to a same-named method of an imported package's
+  type, or stay unresolved inside its own package, so `callers_of` and `tests_for`
+  listed it under the wrong method. A call on a Go value whose type is still unknown is
+  now left ambiguous when both the caller's own package (any file of its directory)
+  and an imported package have a method of that name, instead of binding to the
+  imported one; a method only the imported package has still binds. Rebuild the graph
+  (`code-review-graph build`) to pick this up for files that have not changed.
 - Scala is now parsed with the current `tree-sitter-scala` grammar (a new dependency)
   instead of the older one bundled in `tree-sitter-language-pack`. The bundled grammar
   cannot read Scala 3 code such as a lambda argument whose body starts on the next line

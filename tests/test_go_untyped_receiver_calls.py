@@ -5,11 +5,14 @@ on a ``*Client`` from another file was bound to ``use.go::lzwReader.Close``,
 tier INFERRED, only because ``use.go`` defines a ``Close``. The same held for
 standard library values such as ``bytes.Buffer`` and ``*httptest.Server``.
 
-The caller's own file is the only evidence the fix sets aside, also for a call
-in a package-level ``var``, whose caller is the file. A method in an imported
-package, a method promoted from an embedded struct, and a name both a function
-and a method share still resolve as before.
-See: #1260
+The caller's own file is evidence the fix sets aside, also for a call in a
+package-level ``var``, whose caller is the file. A method promoted from an
+embedded struct, and a name both a function and a method share still resolve
+as before. See: #1260
+
+A Go package is a directory, so a method declared in any file of the caller's
+package competes with one from an imported package: the call stays ambiguous
+between them. A method only an imported package has still binds.
 """
 
 from __future__ import annotations
@@ -196,8 +199,67 @@ VARS_GO = (
     "}\n"
 )
 
+# ``Drain`` is a method here, in ``pool.go`` of the caller's package, and in
+# the imported ``queue``; ``Purge`` only in ``queue``. ``NewThing`` is a
+# method here and a function of the imported ``sub``.
+POOL_GO = (
+    "package demo\n"
+    "\n"
+    "type Pool struct{}\n"
+    "\n"
+    "func (p *Pool) Drain() {}\n"
+    "\n"
+    "func (p *Pool) NewThing() int {\n"
+    "\treturn 0\n"
+    "}\n"
+)
+
+QUEUE_GO = (
+    "package queue\n"
+    "\n"
+    "type Queue struct{}\n"
+    "\n"
+    "func (q *Queue) Drain() {}\n"
+    "\n"
+    "func (q *Queue) Purge() {}\n"
+)
+
+FLUSH_GO = (
+    "package demo\n"
+    "\n"
+    'import "example.com/demo/queue"\n'
+    "\n"
+    "var _ = queue.Queue{}\n"
+    "\n"
+    "func Flush(d interface{ Drain() }) {\n"
+    "\td.Drain()\n"
+    "}\n"
+    "\n"
+    "func Empty(d interface{ Purge() }) {\n"
+    "\td.Purge()\n"
+    "}\n"
+)
+
+QUEUE_EXT_TEST_GO = (
+    "package queue_test\n"
+    "\n"
+    "import \"example.com/demo/queue\"\n"
+    "\n"
+    "type fixture struct {\n"
+    "\tq *queue.Queue\n"
+    "}\n"
+    "\n"
+    "func (fx fixture) Wipe() {\n"
+    "\tfx.q.Purge()\n"
+    "}\n"
+)
+
 FILES = {
     "go.mod": GO_MOD,
+    "pool.go": POOL_GO,
+    "queue/queue.go": QUEUE_GO,
+    "queue/queue_ext_test.go": QUEUE_EXT_TEST_GO,
+    "flush.go": FLUSH_GO,
     "client.go": CLIENT_GO,
     "use.go": USE_GO,
     "sub/sub.go": SUB_GO,
@@ -300,6 +362,33 @@ def test_method_of_imported_package_still_binds(tmp_path):
 
     assert row["target"] == _node(root, "sub/sub.go", "T.Method")
     assert row["tier"] == "INFERRED"
+
+
+def test_same_package_method_competes_with_an_imported_one(tmp_path):
+    root = _build(tmp_path)
+    row = _receiver_call(_calls(root), "Flush", "d")
+
+    assert row["target"] == "Drain", row
+    assert row["tier"] == "AMBIGUOUS", row
+    assert sorted(row["extra"]["ambiguous_targets"]) == sorted([
+        _node(root, "pool.go", "Pool.Drain"),
+        _node(root, "queue/queue.go", "Queue.Drain"),
+    ]), row
+
+
+def test_method_only_an_imported_package_has_still_binds(tmp_path):
+    root = _build(tmp_path)
+    row = _receiver_call(_calls(root), "Empty", "d")
+
+    assert row["target"] == _node(root, "queue/queue.go", "Queue.Purge"), row
+    assert row["tier"] == "INFERRED", row
+
+
+def test_external_test_package_binds_to_the_package_it_imports(tmp_path):
+    root = _build(tmp_path)
+    row = _receiver_call(_calls(root), "fixture.Wipe", "fx.q")
+
+    assert row["target"] == _node(root, "queue/queue.go", "Queue.Purge"), row
 
 
 def test_method_promoted_from_embedded_struct_still_binds(tmp_path):
