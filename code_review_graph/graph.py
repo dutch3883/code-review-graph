@@ -4743,31 +4743,29 @@ class GraphStore:
                     edge_extra,
                     caller_language or ("go" if context_file.endswith(".go") else ""),
                 ):
-                    own_package = {
+                    same_file = {
                         qualified
                         for qualified, candidate_file in candidates
-                        if _directory_of(candidate_file) == _directory_of(context_file)
+                        if candidate_file == context_file
                     }
-                    if any(parent_lookup.get(qualified) for qualified in supported):
+                    if same_file.issuperset(supported):
+                        # ``c.Close()`` calls ``Close`` on whatever ``c`` is.
+                        # A method in the caller's own file may belong to any
+                        # other type, and a Go call cannot name its own
+                        # package, so the file alone is no evidence. See: #1260
+                        supported = []
+                    elif any(parent_lookup.get(qualified) for qualified in supported):
                         # A Go package is a directory: a method in any of its
                         # files answers ``c.Close()`` as well as one from an
                         # import does.
                         supported = supported + [
                             qualified
-                            for qualified, _ in candidates
-                            if qualified in own_package
+                            for qualified, candidate_file in candidates
+                            if _directory_of(candidate_file) == _directory_of(context_file)
                             and qualified not in supported
                             and parent_lookup.get(qualified)
                             and language_lookup.get(qualified) == "go"
                         ]
-                    if own_package.issuperset(supported):
-                        # ``c.Close()`` calls ``Close`` on whatever ``c`` is.
-                        # A method in the caller's package may belong to any
-                        # other type, and a Go call cannot name its own
-                        # package, so the package alone is no evidence. Next
-                        # to a candidate from an import the name stays
-                        # ambiguous. See: #1260
-                        supported = []
                 ambiguous_files = ambiguous_import_targets.get(context_file, set())
                 ambiguity_supported = [
                     qualified

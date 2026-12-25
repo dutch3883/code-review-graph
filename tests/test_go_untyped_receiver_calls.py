@@ -240,10 +240,25 @@ FLUSH_GO = (
     "}\n"
 )
 
+QUEUE_EXT_TEST_GO = (
+    "package queue_test\n"
+    "\n"
+    "import \"example.com/demo/queue\"\n"
+    "\n"
+    "type fixture struct {\n"
+    "\tq *queue.Queue\n"
+    "}\n"
+    "\n"
+    "func (fx fixture) Wipe() {\n"
+    "\tfx.q.Purge()\n"
+    "}\n"
+)
+
 FILES = {
     "go.mod": GO_MOD,
     "pool.go": POOL_GO,
     "queue/queue.go": QUEUE_GO,
+    "queue/queue_ext_test.go": QUEUE_EXT_TEST_GO,
     "flush.go": FLUSH_GO,
     "client.go": CLIENT_GO,
     "use.go": USE_GO,
@@ -367,6 +382,13 @@ def test_method_only_an_imported_package_has_still_binds(tmp_path):
 
     assert row["target"] == _node(root, "queue/queue.go", "Queue.Purge"), row
     assert row["tier"] == "INFERRED", row
+
+
+def test_external_test_package_binds_to_the_package_it_imports(tmp_path):
+    root = _build(tmp_path)
+    row = _receiver_call(_calls(root), "fixture.Wipe", "fx.q")
+
+    assert row["target"] == _node(root, "queue/queue.go", "Queue.Purge"), row
 
 
 def test_method_promoted_from_embedded_struct_still_binds(tmp_path):

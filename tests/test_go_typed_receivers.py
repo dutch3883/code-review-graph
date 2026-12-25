@@ -1190,7 +1190,7 @@ class TestSameMethodNameInAnImportedPackage:
                 "shop/client.go::Client.Refresh",
             )
 
-    def test_graph_built_without_result_lists_reads_as_before(self, tmp_path):
+    def test_graph_built_without_result_lists_leaves_the_call_ambiguous(self, tmp_path):
         self._repo(tmp_path)
         with _store(tmp_path) as store:
             _build(tmp_path, store)
