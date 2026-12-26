@@ -1560,6 +1560,25 @@ def query_graph(
                             "importer": e.source_qualified,
                             "file": e.file_path,
                         }, e)
+            # Scala: an import edge keeps its dotted text, so it is matched
+            # by the package the target's file declares. By name first, so a
+            # file doing both is not reported as a package-wide importer.
+            if node is not None and node.language == "scala":
+                by_name, by_package = store.scala_import_targets(node)
+                for import_target in [*sorted(by_name), *sorted(by_package)]:
+                    for e in store.iter_edges_by_target(import_target):
+                        if e.kind != "IMPORTS_FROM":
+                            continue
+                        if e.source_qualified in seen_importers:
+                            continue
+                        seen_importers.add(e.source_qualified)
+                        row = {
+                            "importer": e.source_qualified,
+                            "file": e.file_path,
+                        }
+                        if import_target in by_package:
+                            row["via_package"] = import_target.removesuffix(".*")
+                        add_result(row, e)
 
         elif pattern == "children_of":
             for e in store.iter_edges_by_source(qn):

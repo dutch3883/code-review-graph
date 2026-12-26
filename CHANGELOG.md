@@ -4,6 +4,18 @@
 
 ### Fixed
 
+- Scala: an import is linked to the package that declares what it names. A Scala file
+  now records the package it declares (`package a` then `package b` is `a.b`; a
+  `package object` counts), so `importers_of` a Scala type lists the files that import it
+  by name (`import app.model.Color`, in braces, renamed) and, marked `via_package`, the
+  files that import its whole package (`import app.model.*`); `importers_of` a Scala file
+  does the same for every top-level declaration of the file. A changed Scala file now
+  reaches its importers in the impact radius. All three used to answer nothing, because
+  the import edge keeps its dotted text and nothing said which file declares the package.
+  A renamed import (`import app.model.{Color as Paint}`, `Color => Paint`) used to lose the
+  name and point at the package; it now names `app.model.Color` and keeps the alias.
+  `import a.X, b.Y` used to become one target `a.X.b.Y`; it is now two. Graphs built
+  before this need a full rebuild to record the packages.
 - Go: a local bound from a call that returns several values (`c, err := NewClient()`,
   `c, _ := newClient(t)`, `var c, err = NewClient()`, `if c, err := NewClient(); ...`)
   now takes the type the function declares at that position, so `c.Refresh()` binds to

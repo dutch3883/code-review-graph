@@ -1057,12 +1057,15 @@ class _ImportSpec(NamedTuple):
 
     ``context`` says when the import does not run as the file loads. See
     ``IMPORT_CONTEXT_KEY``. ``None`` means it does.
+
+    ``alias`` is the local name a renaming import gives what it imports.
     """
 
     module: str
     line: int
     form: Optional[str] = None
     context: Optional[str] = None
+    alias: Optional[str] = None
 
 
 class _GoModule(NamedTuple):
@@ -3416,6 +3419,98 @@ def _csharp_namespaces(root_node) -> list[str]:
     return namespaces
 
 
+def _scala_packages(scope, package: str = "") -> list[str]:
+    """Packages a Scala scope declares members in, in source order.
+
+    ``package a`` followed by ``package b`` puts what follows in ``a.b``, and
+    a ``package object`` is itself a member of the package around it.
+    """
+    declared: list[str] = []
+
+    def declare(name: str) -> None:
+        if name and name not in declared:
+            declared.append(name)
+
+    def qualify(name_node) -> str:
+        name = name_node.text.decode("utf-8", errors="replace")
+        return f"{package}.{name}" if package else name
+
+    for child in scope.named_children:
+        if child.type == "package_clause":
+            name = qualify(next(
+                c for c in child.children if c.type == "package_identifier"
+            ))
+            body = next(
+                (c for c in child.children if c.type == "template_body"), None,
+            )
+            if body is None:
+                package = name
+            else:
+                for nested in _scala_packages(body, name):
+                    declare(nested)
+        elif child.type == "package_object":
+            declare(package)
+            declare(qualify(next(
+                c for c in child.children if c.type == "identifier"
+            )))
+        elif child.type not in ("import_declaration", "comment", "block_comment"):
+            declare(package)
+    return declared
+
+
+_SCALA_RENAMED_IMPORT_TYPES = ("as_renamed_identifier", "arrow_renamed_identifier")
+
+
+def _scala_imports(node) -> list[tuple[str, Optional[str]]]:
+    """What a Scala ``import`` brings in, as (dotted target, local alias).
+
+    A wildcard is ``<package>.*``. ``import a.X, b.Y`` holds both paths as
+    siblings of one node, split at the comma.
+    """
+    imports: list[tuple[str, Optional[str]]] = []
+    path: list[str] = []
+    path_imported = False
+
+    def add(selector) -> None:
+        nonlocal path_imported
+        path_imported = True
+        alias = None
+        if selector.type == "namespace_wildcard":
+            name = "*"
+        elif selector.type in _SCALA_RENAMED_IMPORT_TYPES:
+            original, local = selector.named_children[0], selector.named_children[-1]
+            # ``X => _`` hides X from a wildcard: it imports nothing.
+            if local.type == "wildcard":
+                return
+            name = original.text.decode("utf-8", errors="replace")
+            alias = local.text.decode("utf-8", errors="replace")
+        else:
+            name = selector.text.decode("utf-8", errors="replace")
+        imported = (".".join([*path, name]), alias)
+        if imported not in imports:
+            imports.append(imported)
+
+    def end_path() -> None:
+        nonlocal path, path_imported
+        if path and not path_imported:
+            imports.append((".".join(path), None))
+        path, path_imported = [], False
+
+    for child in node.children:
+        if child.type == "identifier":
+            path.append(child.text.decode("utf-8", errors="replace"))
+        elif child.type == "namespace_selectors":
+            for selector in child.named_children:
+                if selector.type != "comment":
+                    add(selector)
+        elif child.type in ("namespace_wildcard", *_SCALA_RENAMED_IMPORT_TYPES):
+            add(child)
+        elif child.type == ",":
+            end_path()
+    end_path()
+    return imports
+
+
 def file_hash(path: Path) -> str:
     """SHA-256 hash of file contents."""
     return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -4694,6 +4789,12 @@ class CodeParser:
             php_namespaces = _php_namespaces(tree.root_node)
             if php_namespaces:
                 file_extra["php_namespaces"] = php_namespaces
+        # Scala: an import names a package member, never a file, so the
+        # declared package is what links the import back to this file.
+        if language == "scala":
+            scala_packages = _scala_packages(tree.root_node)
+            if scala_packages:
+                file_extra["scala_packages"] = scala_packages
         nodes.append(NodeInfo(
             kind="File",
             name=file_path_str,
@@ -18193,6 +18294,8 @@ class CodeParser:
                 extra[IMPORT_SCOPE_KEY] = scope
             if spec.context:
                 extra[IMPORT_CONTEXT_KEY] = spec.context
+            if spec.alias:
+                extra["scala_alias"] = spec.alias
             edges.append(EdgeInfo(
                 kind="IMPORTS_FROM",
                 source=file_path,
@@ -26138,6 +26241,11 @@ class CodeParser:
                 for spec in self._extract_ruby_import_specs(node)
             ]
         line = node.start_point[0] + 1
+        if language == "scala":
+            return [
+                _ImportSpec(target, line, context=context, alias=alias)
+                for target, alias in _scala_imports(node)
+            ]
         specs = [
             _ImportSpec(module, line, context=context)
             for module in self._extract_import(node, language, source, file_path)
@@ -26333,26 +26441,7 @@ class CodeParser:
                     if val:
                         imports.append(val)
         elif language == "scala":
-            parts = []
-            selectors = []
-            is_wildcard = False
-            for child in node.children:
-                if child.type == "identifier":
-                    parts.append(child.text.decode("utf-8", errors="replace"))
-                elif child.type == "namespace_selectors":
-                    for sub in child.children:
-                        if sub.type == "identifier":
-                            selectors.append(sub.text.decode("utf-8", errors="replace"))
-                elif child.type == "namespace_wildcard":
-                    is_wildcard = True
-            base = ".".join(parts)
-            if selectors:
-                for name in selectors:
-                    imports.append(f"{base}.{name}")
-            elif is_wildcard:
-                imports.append(f"{base}.*")
-            elif base:
-                imports.append(base)
+            imports.extend(target for target, _ in _scala_imports(node))
         elif language == "r":
             # library(pkg), require(pkg), source("file.R")
             func_name = self._r_call_func_name(node)

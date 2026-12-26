@@ -4306,8 +4306,8 @@ class GraphStore:
         """What each file imports: (files, ambiguous candidates, raw names).
 
         One pass over the IMPORTS_FROM edges, with the expansions every
-        resolver needs: C# namespaces, Go packages and Python dotted modules
-        mapped back to the files that declare them.
+        resolver needs: C# namespaces, Scala packages, Go packages and Python
+        dotted modules mapped back to the files that declare them.
         """
         conn = self._conn
         # call-site file -> explicitly imported files
@@ -4339,7 +4339,10 @@ class GraphStore:
             ):
                 short = target_file.rpartition("\\")[2].rpartition(".")[2]
                 if short:
-                    raw_imports.setdefault(row["file_path"], {})[short] = target_file
+                    # Every wildcard is short name ``*``: keyed by its full
+                    # text so a file keeps each package it imports wholesale.
+                    key = target_file if short == "*" else short
+                    raw_imports.setdefault(row["file_path"], {})[key] = target_file
             raw_extra = row["extra"]
             if not raw_extra or raw_extra == "{}":
                 continue
@@ -4370,9 +4373,14 @@ class GraphStore:
         # declared namespaces back to the files declaring them and add
         # those files as import evidence. See: #310, #792
         namespace_files: dict[str, set[str]] = {}
+        # A Scala import names a member of a package (``app.model.Color``) or
+        # all of them (``app.model.*``): either way the package is the part
+        # before the last dot.
+        scala_package_files: dict[str, set[str]] = {}
         for row in conn.execute(
             "SELECT file_path, extra FROM nodes "
-            "WHERE kind = 'File' AND extra LIKE '%\"csharp_namespaces\"%'"
+            "WHERE kind = 'File' AND (extra LIKE '%\"csharp_namespaces\"%' "
+            "OR extra LIKE '%\"scala_packages\"%')"
         ).fetchall():
             try:
                 node_extra = json.loads(row["extra"] or "{}")
@@ -4380,19 +4388,26 @@ class GraphStore:
                 continue
             if not isinstance(node_extra, dict):
                 continue
-            declared = node_extra.get("csharp_namespaces")
-            if not isinstance(declared, list):
-                continue
-            for ns in declared:
-                if isinstance(ns, str) and ns:
-                    namespace_files.setdefault(ns, set()).add(
-                        row["file_path"],
-                    )
-        if namespace_files:
+            for key, declaring_files in (
+                ("csharp_namespaces", namespace_files),
+                ("scala_packages", scala_package_files),
+            ):
+                declared = node_extra.get(key)
+                if not isinstance(declared, list):
+                    continue
+                for ns in declared:
+                    if isinstance(ns, str) and ns:
+                        declaring_files.setdefault(ns, set()).add(
+                            row["file_path"],
+                        )
+        if namespace_files or scala_package_files:
             for imported in import_targets.values():
                 expanded: set[str] = set()
                 for target in imported:
                     expanded |= namespace_files.get(target, set())
+                    expanded |= scala_package_files.get(
+                        target.rpartition(".")[0], set(),
+                    )
                 imported |= expanded
 
         if scoped_dirs:
@@ -5072,6 +5087,31 @@ class GraphStore:
         ).fetchall()
         return [self._row_to_node(r) for r in rows]
 
+    def scala_import_targets(self, node: GraphNode) -> tuple[set[str], set[str]]:
+        """IMPORTS_FROM targets that import a Scala node: (by name, by package).
+
+        A Scala import edge keeps its dotted text. For a declaration that is
+        ``<package>.<Name>``; for a file it is any of its top-level
+        declarations. ``<package>.*`` imports them all.
+        """
+        file_nodes = self.get_nodes_by_file(node.file_path)
+        packages = [
+            package
+            for n in file_nodes if n.kind == "File"
+            for package in n.extra.get("scala_packages") or []
+            if isinstance(package, str) and package
+        ]
+        if node.kind == "File":
+            members = [
+                n.name for n in file_nodes if n.kind != "File" and not n.parent_name
+            ]
+        else:
+            members = [node.qualified_name.partition("::")[2]]
+        return (
+            {f"{package}.{member}" for package in packages for member in members},
+            {f"{package}.*" for package in packages},
+        )
+
     # --- Impact / Graph traversal ---
 
     def _impact_seed_qns(self, changed_files: list[str]) -> set[str]:
@@ -5084,6 +5124,9 @@ class GraphStore:
         reach importers of a changed .cs file. The namespace strings have
         no node rows, so they act purely as bridges and never surface in
         results. See: #310
+
+        A changed Scala file is bridged the same way, by the dotted names
+        an import of it can spell.
 
         Tree-scoped import targets are bridged the same way. A Ruby
         ``require_all "jekyll/converters"`` names a DIRECTORY, and a file
@@ -5104,6 +5147,9 @@ class GraphStore:
                         for ns in n.extra.get("csharp_namespaces") or []:
                             if isinstance(ns, str) and ns:
                                 seeds.add(ns)
+                    elif n.language == "scala":
+                        by_name, by_package = self.scala_import_targets(n)
+                        seeds |= by_name | by_package
         seeds.update(self.tree_scope_bridges(files))
         return seeds
 
