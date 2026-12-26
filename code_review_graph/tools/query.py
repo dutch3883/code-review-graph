@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 from collections import defaultdict, deque
+from itertools import chain
 from pathlib import Path
 from typing import Any
 
@@ -43,6 +44,7 @@ from ..incremental import (
     get_db_path,
     path_within_repo,
 )
+from ..inheritance import is_scala_type_reference
 from ..parser import is_test_file, normalize_file_path, repo_relative_path
 from ..search import hybrid_search
 from ..uncertainty import (
@@ -503,6 +505,9 @@ class _RouteGraph:
         """The nodes a bare edge target could mean, by the rules callers_of uses."""
         name = edge.target_qualified
         if name in _BUILTIN_CALL_NAMES or "::" in name:
+            return []
+        if is_scala_type_reference(edge.extra):
+            # Its package found no type: the name alone is no evidence for one.
             return []
         languages = _compatible_edge_languages(source.language) if source.language else None
         matches = [
@@ -1388,7 +1393,10 @@ def query_graph(
 
         elif pattern == "references_to":
             seen_reference_sources: set[str] = set()
-            for e in store.iter_edges_by_target(qn):
+            reference_targets = store.scala_type_identities(node) if node else [qn]
+            for e in chain.from_iterable(
+                store.iter_edges_by_target(identity) for identity in reference_targets
+            ):
                 if e.kind != "REFERENCES":
                     continue
                 source = lookup_node(e.source_qualified)
@@ -1560,6 +1568,30 @@ def query_graph(
                             "importer": e.source_qualified,
                             "file": e.file_path,
                         }, e)
+            # Scala: an import edge keeps its dotted text, so it is matched
+            # by the package the target's file declares. By name first, so a
+            # file doing both is not reported as a package-wide importer.
+            if node is not None and node.language == "scala":
+                by_name, by_package = store.scala_import_targets(node)
+                for import_target in [*sorted(by_name), *sorted(by_package)]:
+                    imports = store.iter_edges_by_target(import_target)
+                    if import_target in by_name:
+                        imports = chain(
+                            imports, store.iter_scala_member_imports(import_target),
+                        )
+                    for e in imports:
+                        if e.kind != "IMPORTS_FROM":
+                            continue
+                        if e.source_qualified in seen_importers:
+                            continue
+                        seen_importers.add(e.source_qualified)
+                        row = {
+                            "importer": e.source_qualified,
+                            "file": e.file_path,
+                        }
+                        if import_target in by_package:
+                            row["via_package"] = import_target.removesuffix(".*")
+                        add_result(row, e)
 
         elif pattern == "children_of":
             for e in store.iter_edges_by_source(qn):

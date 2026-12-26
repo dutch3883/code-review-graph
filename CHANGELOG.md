@@ -4,6 +4,67 @@
 
 ### Fixed
 
+- Scala: a call on a receiver that has no name (`rows.filter(p).map(f)`,
+  `message.text.map(f)`, `make().update(1)`, a call on a block or a
+  parenthesised result) is no longer bound by its bare method name. With imports now
+  linked to files, such a call was stored as a call to a same-named method of any file
+  the caller imports, and before that to one in its own file. The edge now says the
+  receiver is an expression nothing names, stays unbound, and `callers_of` a same-named
+  method leaves it out. A call on an imported object (`Gender.of(x)`) binds as before.
+  So does a call on a typed receiver (`p.map(f)` on `p: Page`), unless `Page` also has a
+  companion object: that edge is stored unbound with `receiver_type: Page`, as it was
+  before, and `callers_of Page.map` still lists the caller.
+- Scala: a call on a named object, class or enum (`Ref.make(1)`, `Outer.Inner.create(1)`)
+  binds only to a member of what the receiver names. It was bound by method name alone,
+  so `Ref.make(1)` became a call to the `make` of any imported type. The edge keeps the
+  name (`receiver_type`, with `receiver_resolution: class_receiver`); when no reachable
+  member has that owner it stays unbound, and `callers_of` a same-named method leaves it
+  out. `Kind.parse(v)` on an `object Kind` nested in the file is `Kind.parse` when an
+  imported file also declares a `parse`. A member the named object only inherits is not
+  bound.
+- Scala: a call on a value with no declared repository type (`xs.map(f)` on a `List`,
+  `made.claim(1)` after `val made = build()`, a lambda parameter, a pattern variable) is
+  no longer bound through its file or its imports. The edge keeps `receiver` and carries
+  `receiver_binding: unknown`. A value with a declared type binds as before.
+- Scala: a use of a type is recorded, so `references_to` a Scala type answers. `c: Color`,
+  `List[Color]`, `extends Base[Color]`, `Color.RED`, `case Color.RED` and `case c: Color`
+  are each one REFERENCES edge from the enclosing function (else the class, else the
+  file) to `Color`; an enum case is not a node of its own. The type is the one the file
+  means: declared in the file, imported by name (under the name the import gives it),
+  in a package it imports wholesale, declared in the file's own package, or in an outer
+  package that a chained `package a` / `package b` keeps in scope, in that order. A use
+  that names no type of the repository, or one of two, stays in the graph unbound and
+  answers for no type, so a same-named type of another package is never credited; every
+  update decides each use again, so a type added, renamed back or moved after its users
+  were read is picked up without a rebuild, also when the file declaring it was deleted
+  and added again or moved to another directory. A built-in name such as `String` leaves no
+  edge unless a type of the repository in scope carries that name. A class and its
+  companion object answer `references_to` with the same rows. `import app.model.Color.RED`
+  and `import app.model.Color.*` count as importing and using `Color`.
+- Scala: an import is linked to the package that declares what it names. A Scala file
+  now records the package it declares (`package a` then `package b` is `a.b`; a
+  `package object` counts), so `importers_of` a Scala type lists the files that import it
+  by name (`import app.model.Color`, in braces, renamed) and, marked `via_package`, the
+  files that import its whole package (`import app.model.*`); `importers_of` a Scala file
+  does the same for every top-level declaration of the file. A changed Scala file now
+  reaches its importers in the impact radius. All three used to answer nothing, because
+  the import edge keeps its dotted text and nothing said which file declares the package.
+  An import of one name (`import app.model.Color`, also from a Java file) puts only the
+  files declaring that name in scope for a bare call; only `import app.model.*` brings
+  the whole package. Importing a class puts none of its methods in scope: a call with no
+  receiver (`validate(1)`) binds through an import only to a top-level definition, to an
+  imported class (`Page(1)`, `new Page(1)`), to a member the file imports
+  (`import app.model.Fixtures.fixture`, `import app.model.Fixtures.*`) or to a method of
+  an ancestor of the caller's class, and that only when the ancestor's file is the
+  caller's own file or one it imports. A call in a nested class, under a self-type, or
+  after `import Fixtures.*` written once the object itself is imported stays unbound. A
+  Scala file without a package clause is
+  import evidence for no file, so `import helpers` in another language never means a
+  Scala `object helpers`. A renamed import (`import app.model.{Color as Paint}`,
+  `Color => Paint`) used to lose the name and point at the package; it now names
+  `app.model.Color`. `import a.X, b.Y` used to become one target `a.X.b.Y`; it is now
+  two. A graph built earlier needs no rebuild: the first `update` reads every Scala file
+  again, once.
 - Go: a local bound from a call that returns several values (`c, err := NewClient()`,
   `c, _ := newClient(t)`, `var c, err = NewClient()`, `if c, err := NewClient(); ...`)
   now takes the type the function declares at that position, so `c.Refresh()` binds to

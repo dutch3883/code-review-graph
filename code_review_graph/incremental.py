@@ -356,6 +356,12 @@ _NESTED_SCOPE_UNCHANGED_LANGUAGES = ("python", "cpp", "julia", "ruby", "csharp")
 JAVA_RECORD_IDENTITY_VERSION = "1"
 _JAVA_RECORD_METADATA_KEY = "java_record_identity_version"
 _JAVA_RECORD_WORD_RE = re.compile(rb"\brecord\b")
+# A Scala file records the packages it declares and each use of a type, and
+# both are bound across files by package. A graph built before holds them for
+# no file, so every Scala file reparses once, retried through the nested-scope
+# pending list.
+SCALA_PACKAGE_IDENTITY_VERSION = "1"
+_SCALA_PACKAGE_METADATA_KEY = "scala_package_identity_version"
 _CPP_IDENTITY_PENDING_KEY = "cpp_identity_pending"
 _DEPENDENTS_PENDING_KEY = "dependents_reparse_pending"
 
@@ -388,6 +394,16 @@ def _nested_scope_files(store: GraphStore, repo_root: Path) -> set[str]:
     return {
         Path(row[0]).relative_to(repo_root).as_posix()
         for row in rows
+        if Path(row[0]).is_relative_to(repo_root)
+    }
+
+
+def _indexed_scala_files(store: GraphStore, repo_root: Path) -> set[str]:
+    return {
+        Path(row[0]).relative_to(repo_root).as_posix()
+        for row in store._conn.execute(
+            "SELECT DISTINCT file_path FROM nodes WHERE language = 'scala'",
+        )
         if Path(row[0]).is_relative_to(repo_root)
     }
 
@@ -3398,6 +3414,7 @@ def full_build(
     store.set_metadata(_NESTED_SCOPE_METADATA_KEY, NESTED_SCOPE_IDENTITY_VERSION)
     store.set_metadata(_NESTED_SCOPE_PENDING_KEY, "[]")
     store.set_metadata(_JAVA_RECORD_METADATA_KEY, JAVA_RECORD_IDENTITY_VERSION)
+    store.set_metadata(_SCALA_PACKAGE_METADATA_KEY, SCALA_PACKAGE_IDENTITY_VERSION)
     # Record the attempted C# format and retry only failed files. Holding the
     # entire version gate open for one bad file repeats a full build (#944).
     store.set_metadata(_CSHARP_IDENTITY_METADATA_KEY, CSHARP_IDENTITY_VERSION)
@@ -3572,6 +3589,11 @@ def incremental_update(
         if not java_record_files:
             store.set_metadata(_JAVA_RECORD_METADATA_KEY, JAVA_RECORD_IDENTITY_VERSION)
             java_record_upgrade = False
+    scala_package_upgrade = (
+        store.get_metadata(_SCALA_PACKAGE_METADATA_KEY) != SCALA_PACKAGE_IDENTITY_VERSION
+    )
+    if scala_package_upgrade:
+        pending_nested |= _indexed_scala_files(store, repo_root)
     content_mismatches: list[str] = []
     current_hashes: dict[str, str] = {}
     known_text: set[str] | None = None
@@ -3903,6 +3925,8 @@ def incremental_update(
         )
     if java_record_upgrade:
         store.set_metadata(_JAVA_RECORD_METADATA_KEY, JAVA_RECORD_IDENTITY_VERSION)
+    if scala_package_upgrade:
+        store.set_metadata(_SCALA_PACKAGE_METADATA_KEY, SCALA_PACKAGE_IDENTITY_VERSION)
     if csharp_upgrade or pending_csharp or any(p.endswith(".cs") for p in all_files):
         store.set_metadata(_CSHARP_IDENTITY_METADATA_KEY, CSHARP_IDENTITY_VERSION)
         store.set_metadata(_CSHARP_PENDING_METADATA_KEY, json.dumps(sorted(
