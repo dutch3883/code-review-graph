@@ -495,6 +495,15 @@ def test_a_java_import_of_a_scala_type_is_evidence_for_its_file(tmp_path):
     assert _absolute(tmp_path, "other/Shapes.scala") not in imported
 
 
+def test_a_scala_file_without_a_package_is_no_import_evidence_for_another_language(tmp_path):
+    _build(tmp_path, {
+        "helpers.scala": "object helpers {\n  def run(n: Int): Int = n\n}\n",
+        "py/use.py": "import helpers\n\n\ndef go():\n    helpers.run(1)\n    run(2)\n",
+    })
+
+    assert _call_targets(tmp_path, "py/use.py::go") == {"run"}
+
+
 def _stored_references(root: Path) -> set[tuple[str, str]]:
     prefix = root.resolve().as_posix() + "/"
     store, _ = _get_store(repo_root=str(root))
@@ -578,6 +587,119 @@ def test_importing_one_type_leaves_the_rest_of_its_package_out_of_scope(tmp_path
     assert _call_targets(tmp_path, "client/J.java::J.f") == {"render"}
 
 
+_MEMBERS = """\
+package app.model
+
+class Validator {
+  def validate(n: Int): Int = n
+  def log(m: String): Unit = ()
+}
+
+case class Page(n: Int)
+
+trait Logging {
+  def info(m: String): Unit = ()
+}
+
+object Fixtures {
+  def fixture(n: Int): Int = n
+}
+"""
+
+
+def _bare_calls(root: Path, imports: str, declaration: str, *calls: str) -> set[str]:
+    """What the calls in ``Svc.go`` are stored as, beside the types of ``_MEMBERS``."""
+    body = "\n".join(f"    {call}" for call in calls)
+    _build(root, {
+        "model/Members.scala": _MEMBERS,
+        "model/Top.scala": "package app.model\n\ndef helper(n: Int): Int = n\n",
+        "svc/Svc.scala": (
+            f"package app.svc\n\n{imports}\n\n"
+            "class Base {\n  def inherited(n: Int): Int = n\n}\n\n"
+            f"{declaration} {{\n  def go(): Unit = {{\n{body}\n  }}\n"
+            "  def own(n: Int): Int = n\n}\n\n"
+            "object Svc {\n  def made(n: Int): Int = n\n}\n"
+        ),
+    })
+    return _call_targets(root, "svc/Svc.scala::Svc.go")
+
+
+def test_a_call_without_a_receiver_is_not_a_call_to_a_method_of_an_imported_class(tmp_path):
+    assert _bare_calls(
+        tmp_path, "import app.model.{Validator, Page, Logging}",
+        "class Svc extends ExternalBase", "validate(1)", 'log("x")',
+    ) == {"validate", "log"}
+
+
+def test_a_call_in_a_class_body_is_not_a_call_to_a_method_of_an_imported_class(tmp_path):
+    _build(tmp_path, {
+        "model/Members.scala": _MEMBERS,
+        "svc/Svc.scala": (
+            "package app.svc\n\nimport app.model.Validator\n\n"
+            "class Svc extends ExternalBase {\n  val checked = validate(1)\n}\n"
+        ),
+    })
+
+    assert _call_targets(tmp_path, "svc/Svc.scala") == {"validate"}
+
+
+def test_importing_a_package_wholesale_puts_no_method_of_its_classes_in_scope(tmp_path):
+    assert _bare_calls(
+        tmp_path, "import app.model.*", "class Svc", "validate(1)", "fixture(2)",
+    ) == {"validate", "fixture"}
+
+
+@pytest.mark.parametrize("statement", [
+    "import app.model.Fixtures.*",
+    "import app.model.Fixtures._",
+    "import app.model.Fixtures.fixture",
+    "import app.model.Fixtures.{fixture}",
+])
+def test_a_call_without_a_receiver_is_a_call_to_a_member_the_file_imports(
+    tmp_path, statement,
+):
+    assert _bare_calls(tmp_path, statement, "class Svc", "fixture(1)") == {
+        "model/Members.scala::Fixtures.fixture",
+    }
+
+
+def test_importing_one_member_leaves_the_other_members_out_of_scope(tmp_path):
+    assert _bare_calls(
+        tmp_path, "import app.model.Validator.log", "class Svc", "validate(1)",
+    ) == {"validate"}
+
+
+@pytest.mark.parametrize("call", ["Page(1)", "new Page(1)"])
+def test_constructing_an_imported_class_is_a_call_to_that_class(tmp_path, call):
+    assert _bare_calls(tmp_path, "import app.model.Page", "class Svc", call) == {
+        "model/Members.scala::Page",
+    }
+
+
+def test_a_call_without_a_receiver_is_a_call_to_an_imported_top_level_definition(tmp_path):
+    assert _bare_calls(tmp_path, "import app.model.helper", "class Svc", "helper(1)") == {
+        "model/Top.scala::helper",
+    }
+
+
+@pytest.mark.parametrize("declaration, call, target", [
+    ("class Svc", "own(1)", "svc/Svc.scala::Svc.own"),
+    ("class Svc", "made(1)", "svc/Svc.scala::Svc.made"),
+    ("class Svc extends Base", "inherited(1)", "svc/Svc.scala::Base.inherited"),
+    (
+        "class Svc extends Base with Logging with ExternalBase", 'info("x")',
+        "model/Members.scala::Logging.info",
+    ),
+    ("class Svc extends Validator", "validate(1)", "model/Members.scala::Validator.validate"),
+])
+def test_a_call_without_a_receiver_is_a_call_to_a_member_of_its_own_class_or_an_ancestor(
+    tmp_path, declaration, call, target,
+):
+    assert _bare_calls(
+        tmp_path, "import app.model.{Validator, Logging}", declaration, call,
+    ) == {target}
+
+
 @pytest.mark.parametrize("statement", [
     "import app.model.Color.RED", "import app.model.Color.*",
 ])
@@ -636,6 +758,49 @@ def test_a_type_renamed_away_and_back_keeps_its_references(tmp_path):
 
     assert _referrers(tmp_path, "model/Color.scala::Color") == _ALL_COLOR_USERS
     assert _importers(tmp_path, "model/Color.scala::Color") == _COLOR_IMPORTERS
+
+
+def test_a_type_whose_file_is_removed_and_added_again_keeps_its_references(tmp_path):
+    _build_committed(tmp_path, {"model/Color.scala": _COLOR, **_COLOR_USERS})
+
+    _update(tmp_path, {"model/Color.scala": None})
+
+    assert {target for _, target in _stored_references(tmp_path)} == {
+        "Color", "app.model.Color",
+    }
+    assert {source for source, _ in _stored_references(tmp_path)} == _ALL_COLOR_USERS
+
+    _update(tmp_path, {"model/Color.scala": _COLOR})
+
+    assert _referrers(tmp_path, "model/Color.scala::Color") == _ALL_COLOR_USERS
+    assert _importers(tmp_path, "model/Color.scala::Color") == _COLOR_IMPORTERS
+
+
+def test_a_type_whose_file_moves_within_its_package_keeps_its_references(tmp_path):
+    _build_committed(tmp_path, {"model/Color.scala": _COLOR, **_COLOR_USERS})
+
+    _update(tmp_path, {"model/Color.scala": None, "paint/Color.scala": _COLOR})
+
+    assert _referrers(tmp_path, "paint/Color.scala::Color") == _ALL_COLOR_USERS
+    assert _importers(tmp_path, "paint/Color.scala::Color") == _COLOR_IMPORTERS
+
+    _update(tmp_path, {"paint/Color.scala": None, "model/Color.scala": _COLOR})
+
+    assert _referrers(tmp_path, "model/Color.scala::Color") == _ALL_COLOR_USERS
+
+
+def test_a_type_removed_while_a_user_is_edited_is_referenced_again_once_it_returns(tmp_path):
+    _build_committed(tmp_path, {"model/Color.scala": _COLOR, **_COLOR_USERS})
+
+    _update(tmp_path, {
+        "model/Color.scala": None,
+        "model/Neighbour.scala": (
+            "package app.model\n\nclass Neighbour(val c: Color, val n: Int)\n"
+        ),
+    })
+    _update(tmp_path, {"model/Color.scala": _COLOR})
+
+    assert _referrers(tmp_path, "model/Color.scala::Color") == _ALL_COLOR_USERS
 
 
 @pytest.mark.parametrize("moved_to, removed", [

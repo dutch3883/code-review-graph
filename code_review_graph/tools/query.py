@@ -44,7 +44,7 @@ from ..incremental import (
     get_db_path,
     path_within_repo,
 )
-from ..inheritance import SCALA_TYPE_REFERENCE
+from ..inheritance import is_scala_type_reference
 from ..parser import is_test_file, normalize_file_path, repo_relative_path
 from ..search import hybrid_search
 from ..uncertainty import (
@@ -506,7 +506,7 @@ class _RouteGraph:
         name = edge.target_qualified
         if name in _BUILTIN_CALL_NAMES or "::" in name:
             return []
-        if edge.extra.get("reference_form") == SCALA_TYPE_REFERENCE:
+        if is_scala_type_reference(edge.extra):
             # Its package found no type: the name alone is no evidence for one.
             return []
         languages = _compatible_edge_languages(source.language) if source.language else None

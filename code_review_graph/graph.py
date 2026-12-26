@@ -60,6 +60,7 @@ from .inheritance import (
     SCALA_UNIMPORTED_TYPES,
     InheritanceIndex,
     ScalaDeclarations,
+    is_scala_type_reference,
 )
 from .migrations import (
     LATEST_VERSION,
@@ -145,15 +146,6 @@ def _ambiguous_collision_extra(extra: dict, base: str, candidates: list[str]) ->
         "confidence_tier": _COLLISION_AMBIGUOUS_TIER,
     })
     return marked
-
-
-def _is_scala_type_reference(extra: Optional[dict]) -> bool:
-    """Is this a use of a Scala type, which a class and its companion object share?
-
-    The two are one type under one name in one file, so that name is no
-    ambiguity for the use.
-    """
-    return bool(extra) and extra.get("reference_form") == SCALA_TYPE_REFERENCE
 
 
 def _bound_collision_extra(extra: dict) -> dict:
@@ -876,6 +868,17 @@ def _claimed_owner(edge_extra: dict) -> Optional[str]:
         return None
     owner, dot, _ = claimed.rsplit("::", 1)[-1].rpartition(".")
     return owner if dot and owner else None
+
+
+#: SQL ``LIKE`` form of ``is_scala_type_reference``, for a read that never
+#: loads the edge.
+_SCALA_TYPE_REFERENCE_LIKE = f'%"{SCALA_TYPE_REFERENCE}"%'
+
+#: Edge keys that record what a call was made on. A call carrying none of
+#: them was written with no receiver.
+_RECEIVER_EVIDENCE_KEYS = frozenset({
+    "receiver", "receiver_form", "receiver_type", "receiver_binding",
+})
 
 
 def _named_owner(edge_extra: dict) -> Optional[str]:
@@ -1835,7 +1838,7 @@ class GraphStore:
                 candidates = cache[endpoint]
             if len(candidates) == 1:
                 resolved.append(candidates[0])
-            elif index == called and not _is_scala_type_reference(extra):
+            elif index == called and not is_scala_type_reference(extra):
                 resolved.append(_plain_collision_name(endpoint))
                 extra = _ambiguous_collision_extra(extra or {}, endpoint, candidates)
             else:
@@ -1936,7 +1939,7 @@ class GraphStore:
                     if row["id"] in handled:
                         continue
                     extra = _load_collision_extra(row["extra"])
-                    if not _is_scala_type_reference(extra):
+                    if not is_scala_type_reference(extra):
                         settle(row, column, extra, base)
 
         if not updates:
@@ -2353,7 +2356,7 @@ class GraphStore:
             target = source
         elif (
             target_candidates and edge.kind in _COLLISION_CALL_KINDS
-            and not _is_scala_type_reference(edge.extra)
+            and not is_scala_type_reference(edge.extra)
         ):
             # Nothing at the call says which definition it means, and the
             # first one is no better a guess than the rest.
@@ -2630,7 +2633,7 @@ class GraphStore:
             )
         for row in rows:
             edge = self._row_to_edge(row)
-            if not _is_parenless_read(edge.extra) and not _is_scala_type_reference(edge.extra):
+            if not _is_parenless_read(edge.extra) and not is_scala_type_reference(edge.extra):
                 yield edge
 
     def iter_unbound_inheritance_edges(
@@ -3775,7 +3778,7 @@ class GraphStore:
             "SELECT id, target_qualified, file_path, extra FROM edges "
             "WHERE kind = 'REFERENCES' AND extra LIKE ? AND ("
             "target_qualified NOT LIKE '%::%' OR extra LIKE '%\"bare_call_target\"%')",
-            (f'%"{SCALA_TYPE_REFERENCE}"%',),
+            (_SCALA_TYPE_REFERENCE_LIKE,),
         ).fetchall()
         if not uses:
             return
@@ -3785,6 +3788,8 @@ class GraphStore:
         dropped: list[tuple[int]] = []
         for edge in uses:
             stored = _load_edge_extra(edge["extra"])
+            if not is_scala_type_reference(stored):
+                continue
             written = stored.get("bare_call_target") or edge["target_qualified"]
             declaration = declarations.resolve_type(
                 written, edge["file_path"], raw_imports.get(edge["file_path"], ()),
@@ -3798,17 +3803,49 @@ class GraphStore:
             target = declaration or written
             if target != edge["target_qualified"] or extra != stored:
                 rebound.append((target, json.dumps(extra), edge["id"]))
-        if not rebound and not dropped:
+        self._retarget_edges(rebound, dropped)
+
+    def restore_scala_type_references(self, removed_files: list[str]) -> None:
+        """Unbind each use of a Scala type declared in *removed_files*.
+
+        Removing a file deletes the edges into its nodes. A use put back under
+        the name its source wrote outlives the type and is bound again when
+        the type returns, in that file or another.
+        """
+        removed = set(removed_files)
+        unbound: list[tuple[str, str, int]] = []
+        for edge in self._conn.execute(
+            "SELECT e.id, e.extra, n.file_path AS target_file FROM edges e "
+            "JOIN nodes n ON e.target_qualified = n.qualified_name "
+            "WHERE e.kind = 'REFERENCES' AND e.extra LIKE '%\"bare_call_target\"%'",
+        ).fetchall():
+            extra = _load_edge_extra(edge["extra"])
+            written = extra.pop("bare_call_target", None)
+            if (
+                edge["target_file"] in removed
+                and is_scala_type_reference(extra)
+                and isinstance(written, str)
+            ):
+                unbound.append((written, json.dumps(extra), edge["id"]))
+        self._retarget_edges(unbound)
+
+    def _retarget_edges(
+        self,
+        retargeted: list[tuple[str, str, int]],
+        dropped: Iterable[tuple[int]] = (),
+    ) -> None:
+        """Write (target, extra, id) for each edge kept and delete each (id,) dropped."""
+        if not retargeted and not dropped:
             return
         self._begin_immediate()
         try:
-            conn.executemany(
-                "UPDATE edges SET target_qualified = ?, extra = ? WHERE id = ?", rebound,
+            self._conn.executemany(
+                "UPDATE edges SET target_qualified = ?, extra = ? WHERE id = ?", retargeted,
             )
-            conn.executemany("DELETE FROM edges WHERE id = ?", dropped)
-            conn.commit()
+            self._conn.executemany("DELETE FROM edges WHERE id = ?", dropped)
+            self._conn.commit()
         except BaseException:
-            conn.rollback()
+            self._conn.rollback()
             raise
         self._drop_networkx_cache()
 
@@ -4635,6 +4672,7 @@ class GraphStore:
         # into memory (millions of rows on large graphs, issue #721).
         bare_edges = conn.execute(select_sql, (kind,))
         inheritance = InheritanceIndex(conn, import_targets, raw_imports)
+        scala = ScalaDeclarations(conn)
         # The function making the call: the edge's source for CALLS, and its
         # target for TESTED_BY, whose source is the callee.
         caller_column = (
@@ -4860,6 +4898,28 @@ class GraphStore:
                     supported = [
                         qualified for qualified in supported
                         if _same_owner(parent_lookup.get(qualified), named_owner)
+                    ]
+                elif not _RECEIVER_EVIDENCE_KEYS.intersection(edge_extra):
+                    # ``validate(1)`` beside ``import pkg.Validator``: importing
+                    # a Scala class puts none of its methods in scope. A method
+                    # of another file is one the caller inherits or the file
+                    # imports as a member.
+                    out_of_scope = {
+                        qualified
+                        for qualified, candidate_file in candidates
+                        if candidate_file != context_file
+                        and language_lookup.get(qualified) == "scala"
+                        and (owner := parent_lookup.get(qualified))
+                        and qualified.rpartition(".")[0]
+                        not in inheritance.ancestors(caller_class)
+                        and not scala.imports_member(
+                            raw_imports.get(context_file, {}).values(),
+                            candidate_file, owner, bare_name,
+                        )
+                    }
+                    supported = [
+                        qualified for qualified in supported
+                        if qualified not in out_of_scope
                     ]
                 ambiguous_files = ambiguous_import_targets.get(context_file, set())
                 ambiguity_supported = [
@@ -5380,7 +5440,7 @@ class GraphStore:
                 f"AND COALESCE(edges.target_resolution, {TARGET_RESOLUTION_EXPR}) "
                 "= 'unresolved' AND COALESCE(edges.extra, '') NOT LIKE ?",
                 # Its package found no type: the name is no missed call site.
-                (f'%"{SCALA_TYPE_REFERENCE}"%',),
+                (_SCALA_TYPE_REFERENCE_LIKE,),
             ).fetchone()
             return int(row[0]) if row else 0
         finally:

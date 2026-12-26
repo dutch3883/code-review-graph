@@ -10,8 +10,10 @@
   linked to files, such a call was stored as a call to a same-named method of any file
   the caller imports, and before that to one in its own file. The edge now says the
   receiver is an expression nothing names, stays unbound, and `callers_of` a same-named
-  method leaves it out. A call on a typed receiver (`p.map(f)` on `p: Page`) and a call
-  on an imported object (`Gender.of(x)`) bind as before.
+  method leaves it out. A call on an imported object (`Gender.of(x)`) binds as before.
+  So does a call on a typed receiver (`p.map(f)` on `p: Page`), unless `Page` also has a
+  companion object: that edge is stored unbound with `receiver_type: Page`, as it was
+  before, and `callers_of Page.map` still lists the caller.
 - Scala: a call on a named object, class or enum (`Ref.make(1)`, `Outer.Inner.create(1)`)
   binds only to a member of what the receiver names. It was bound by method name alone,
   so `Ref.make(1)` became a call to the `make` of any imported type. The edge keeps the
@@ -34,7 +36,8 @@
   that names no type of the repository, or one of two, stays in the graph unbound and
   answers for no type, so a same-named type of another package is never credited; every
   update decides each use again, so a type added, renamed back or moved after its users
-  were read is picked up without a rebuild. A built-in name such as `String` leaves no
+  were read is picked up without a rebuild, also when the file declaring it was deleted
+  and added again or moved to another directory. A built-in name such as `String` leaves no
   edge unless a type of the repository in scope carries that name. A class and its
   companion object answer `references_to` with the same rows. `import app.model.Color.RED`
   and `import app.model.Color.*` count as importing and using `Color`.
@@ -48,7 +51,13 @@
   the import edge keeps its dotted text and nothing said which file declares the package.
   An import of one name (`import app.model.Color`, also from a Java file) puts only the
   files declaring that name in scope for a bare call; only `import app.model.*` brings
-  the whole package. A renamed import (`import app.model.{Color as Paint}`,
+  the whole package. Importing a class puts none of its methods in scope: a call with no
+  receiver (`validate(1)`) binds through an import only to a top-level definition, to an
+  imported class (`Page(1)`, `new Page(1)`), to a member the file imports
+  (`import app.model.Fixtures.fixture`, `import app.model.Fixtures.*`) or to a member of
+  a class the caller's class inherits from. A Scala file without a package clause is
+  import evidence for no file, so `import helpers` in another language never means a
+  Scala `object helpers`. A renamed import (`import app.model.{Color as Paint}`,
   `Color => Paint`) used to lose the name and point at the package; it now names
   `app.model.Color`. `import a.X, b.Y` used to become one target `a.X.b.Y`; it is now
   two. A graph built earlier needs no rebuild: the first `update` reads every Scala file

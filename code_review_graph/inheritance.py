@@ -40,6 +40,15 @@ _SINGLE_SUPERCLASS = frozenset({
 #: Scala type, to be bound by ``ScalaDeclarations.resolve_type``.
 SCALA_TYPE_REFERENCE = "scala_type"
 
+def is_scala_type_reference(extra: Optional[dict]) -> bool:
+    """Is this a use of a Scala type, which a class and its companion object share?
+
+    The two are one type under one name in one file, so that name is no
+    ambiguity for the use. Unbound, it is no evidence for a same-named thing.
+    """
+    return bool(extra) and extra.get("reference_form") == SCALA_TYPE_REFERENCE
+
+
 #: Types every Scala file sees without an import (``scala``, ``Predef``,
 #: ``java.lang``). A use of one that no type of the graph answers is no edge.
 SCALA_UNIMPORTED_TYPES = frozenset({
@@ -149,8 +158,11 @@ class ScalaDeclarations:
             "OR (kind != 'File' AND COALESCE(parent_name, '') = ''))"
         ):
             declaration = (row["file_path"], row["parent_name"] or "", row["name"])
-            for dotted in self._dotted_names(*declaration):
-                files.setdefault(dotted, set()).add(row["file_path"])
+            # Only a file of the empty package can import from it, and the
+            # text of such an import is a bare name any language may write.
+            if row["file_path"] in self._packages:
+                for dotted in self._dotted_names(*declaration):
+                    files.setdefault(dotted, set()).add(row["file_path"])
             if row["kind"] == "Class":
                 companions.setdefault(declaration, []).append(row["qualified_name"])
         for (file_path, outer, name), nodes in companions.items():
@@ -188,6 +200,18 @@ class ScalaDeclarations:
                 return files[owner]
             owner = owner.rpartition(".")[0]
         return set()
+
+    def imports_member(
+        self, imports: Iterable[str], file_path: str, owner: str, name: str,
+    ) -> bool:
+        """Does one of *imports* name *name* of *owner* in *file_path*, or all its members?
+
+        ``import pkg.Obj.name`` and ``import pkg.Obj.*`` put ``name`` in scope
+        on its own; ``import pkg.Obj`` does not.
+        """
+        spelled = set(self._dotted_names(file_path, owner, name))
+        spelled.update(f"{dotted}.*" for dotted in self._dotted_names(file_path, "", owner))
+        return not spelled.isdisjoint(imports)
 
     def import_targets(
         self, file_path: str, declarations: Iterable[tuple[str, str]],
@@ -430,6 +454,17 @@ class InheritanceIndex:
                     & namespaces
                 ])
         return None
+
+    def ancestors(self, class_name: str) -> set[str]:
+        """Every class the graph can name that *class_name* inherits from."""
+        found: set[str] = set()
+        frontier = [class_name] if class_name in self._classes else []
+        while frontier:
+            for parent in self._parents_of(frontier.pop())[0]:
+                if parent not in found:
+                    found.add(parent)
+                    frontier.append(parent)
+        return found
 
     def inherited_method(self, class_name: str, method: str) -> Optional[str]:
         """The ancestor method a call to *method* on *class_name* runs, if sure.

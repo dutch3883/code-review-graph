@@ -2967,6 +2967,7 @@ def _reconcile_stale_files(
     stale_files = sorted(stored_files - current_paths)
     if stale_files and remove:
         restore_csharp_references(store, stale_files)
+        store.restore_scala_type_references(stale_files)
         store.remove_files_permanently(stale_files, stored_paths=True)
     return stale_files
 
@@ -3898,6 +3899,7 @@ def incremental_update(
         # Return incoming C# calls to their raw references while the deleted
         # declarations can still be joined, so a recreated type binds again.
         restore_csharp_references(store, to_remove)
+        store.restore_scala_type_references(to_remove)
         removed_files = store.remove_files_permanently(
             to_remove, stored_paths=True,
         )
