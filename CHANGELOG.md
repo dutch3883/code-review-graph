@@ -4,6 +4,18 @@
 
 ### Fixed
 
+- Scala: a call on a receiver that has no name (`rows.filter(p).map(f)`,
+  `message.text.map(f)`, `make().update(1)`, `Outer.Inner.of(x)`, a call on a block or a
+  parenthesised result) is no longer bound by its bare method name. With imports now
+  linked to files, such a call was stored as a call to a same-named method of any file
+  the caller imports, and before that to one in its own file. The edge now says the
+  receiver is an expression nothing names, stays unbound, and `callers_of` a same-named
+  method leaves it out. A call on a typed receiver (`p.map(f)` on `p: Page`) and a call
+  on an imported object (`Gender.of(x)`) bind as before.
+- A call whose receiver names the owner of one of several same-named methods the file
+  can reach binds to that one: `Kind.parse(v)` on an `object Kind` nested in the file is
+  `Kind.parse` again when an imported file also declares a `parse`. Linking Scala imports
+  to files had left it ambiguous.
 - Scala: a use of a type is recorded, so `references_to` a Scala type answers. `c: Color`,
   `List[Color]`, `extends Base[Color]`, `Color.RED`, `case Color.RED` and `case c: Color`
   are each one REFERENCES edge from the enclosing function (else the class, else the

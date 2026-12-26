@@ -4847,6 +4847,14 @@ class GraphStore:
                             and parent_lookup.get(qualified)
                             and language_lookup.get(qualified) == "go"
                         ]
+                receiver = edge_extra.get("receiver")
+                if len(supported) > 1 and isinstance(receiver, str) and receiver:
+                    # ``Kind.parse(v)`` beside an imported ``parse``: of the
+                    # methods the file can reach, the receiver names its owner.
+                    supported = [
+                        qualified for qualified in supported
+                        if _same_owner(parent_lookup.get(qualified), receiver)
+                    ] or supported
                 ambiguous_files = ambiguous_import_targets.get(context_file, set())
                 ambiguity_supported = [
                     qualified

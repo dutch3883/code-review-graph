@@ -18625,6 +18625,11 @@ class CodeParser:
                     # In PHP, ``$this->service->run()`` inside a test named
                     # ``run`` was bound to that test itself (#850).
                     call_extra["receiver_form"] = "expression"
+                elif method_name and language == "scala":
+                    # ``rows.filter(p).map(f)``: nothing names what ``map`` is
+                    # called on, so no file or import can say whose it is.
+                    call_extra["receiver_form"] = "expression"
+                    call_extra["receiver_binding"] = "unknown"
                 elif (
                     method_name
                     and language == "java"
@@ -18897,12 +18902,12 @@ class CodeParser:
             read = self._TYPED_READS[language]
             receiver = node.child_by_field_name(read.receiver_field)
             method = node.child_by_field_name(read.method_field)
-            if receiver is None or method is None or receiver.type != "identifier":
+            if method is None:
                 return None, None
-            return (
-                receiver.text.decode("utf-8", errors="replace"),
-                method.text.decode("utf-8", errors="replace"),
-            )
+            method_name = method.text.decode("utf-8", errors="replace")
+            if receiver is None or receiver.type != "identifier":
+                return None, method_name
+            return receiver.text.decode("utf-8", errors="replace"), method_name
 
         # ``client.m[T](c)`` leaves its one edge from the ``generic_function``.
         if language == "scala" and node.type in ("call_expression", "generic_function"):

@@ -213,3 +213,119 @@ class Service {{
     bare = _call_from(edges, "Service.untyped", "refresh")
     assert bare.target == "refresh"
     assert bare.extra == {"receiver": "made"}
+
+
+_PAGE = """\
+package app.model
+
+case class Page(items: List[Int]) {
+  def map(f: Int => Int): Page = this
+}
+
+object Gender {
+  def of(code: String): String = code
+}
+"""
+
+_REPORT = """\
+package app.use
+
+import app.model.{Gender, Page}
+
+final case class Message(text: Option[String])
+
+object Report {
+  def onField(message: Message) = message.text.map { t => t.trim }
+  def onCall(xs: List[Int]) = xs.filter(_ > 0).map(_ + 1)
+  def onParens(xs: List[Int]) = (xs ++ xs).map(_ + 1)
+  def onBlock(xs: List[Int]) = { xs }.map(_ + 1)
+  def onPath() = wrap(Template.Response.of(done = true))
+  def typed(p: Page) = p.map(_ + 1)
+  def named() = Gender.of("x")
+}
+"""
+
+
+@pytest.mark.parametrize("caller, method", [
+    ("Report.onField", "map"),
+    ("Report.onCall", "map"),
+    ("Report.onParens", "map"),
+    ("Report.onBlock", "map"),
+    ("Report.onPath", "of"),
+])
+def test_a_call_on_an_unnamed_receiver_is_marked_as_one(caller, method):
+    edge = _call_from(_parse(_REPORT), caller, method)
+
+    assert edge.target == method
+    assert edge.extra == {"receiver_form": "expression", "receiver_binding": "unknown"}
+
+
+def test_a_call_on_an_unnamed_receiver_is_not_a_call_to_an_imported_method(tmp_path):
+    _build(tmp_path, {"Page.scala": _PAGE, "Report.scala": _REPORT})
+
+    assert _callers(tmp_path, "Page.scala", "Page.map") == {"Report.typed"}
+    assert _callers(tmp_path, "Page.scala", "Gender.of") == {"Report.named"}
+
+
+def test_a_call_on_an_unnamed_receiver_is_not_a_call_to_a_method_of_its_own_file(tmp_path):
+    _build(tmp_path, {"Holder.scala": """\
+package app
+
+class Holder {
+  def update(v: Int): Unit = ()
+  def run(): Unit = make().update(2)
+}
+"""})
+
+    assert _callers(tmp_path, "Holder.scala", "Holder.update") == set()
+
+
+_EXTRA = """\
+package app.other
+
+object Extra {
+  def fromString(s: String): String = s
+  def update(v: Int): Unit = ()
+}
+"""
+
+
+def test_a_call_on_an_object_nested_in_the_file_keeps_its_method_beside_an_imported_one(
+    tmp_path,
+):
+    _build(tmp_path, {"Extra.scala": _EXTRA, "Outer.scala": """\
+package app.model
+
+import app.other.Extra
+
+object Outer {
+  object Kind {
+    def fromString(s: String): Int = 1
+  }
+  def read(v: String) = Kind.fromString(v)
+}
+"""})
+
+    assert _callers(tmp_path, "Outer.scala", "Outer.Kind.fromString") == {"Outer.read"}
+    assert _callers(tmp_path, "Extra.scala", "Extra.fromString") == set()
+
+
+def test_a_call_on_an_untyped_value_is_not_a_call_to_a_same_named_method_of_its_file(
+    tmp_path,
+):
+    _build(tmp_path, {"Extra.scala": _EXTRA, "Holder.scala": """\
+package app.model
+
+import app.other.Extra
+
+class Holder {
+  def update(v: Int): Unit = ()
+  def run(): Unit = {
+    val ref = make()
+    ref.update(1)
+  }
+}
+"""})
+
+    assert _callers(tmp_path, "Holder.scala", "Holder.update") == set()
+    assert _callers(tmp_path, "Extra.scala", "Extra.update") == set()
