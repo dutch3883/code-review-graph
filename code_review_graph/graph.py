@@ -1983,6 +1983,7 @@ class GraphStore:
         """
         if not stored_paths:
             file_paths = [normalize_file_path(p) for p in file_paths]
+        self.restore_scala_type_references(file_paths)
         changed = 0
         has_embeddings = self._conn.execute(
             "SELECT 1 FROM sqlite_master "
@@ -4899,19 +4900,20 @@ class GraphStore:
                         qualified for qualified in supported
                         if _same_owner(parent_lookup.get(qualified), named_owner)
                     ]
-                elif not _RECEIVER_EVIDENCE_KEYS.intersection(edge_extra):
+                elif supported and not _RECEIVER_EVIDENCE_KEYS.intersection(edge_extra):
                     # ``validate(1)`` beside ``import pkg.Validator``: importing
                     # a Scala class puts none of its methods in scope. A method
                     # of another file is one the caller inherits or the file
                     # imports as a member.
+                    ancestors = inheritance.ancestors(caller_class)
                     out_of_scope = {
                         qualified
                         for qualified, candidate_file in candidates
-                        if candidate_file != context_file
+                        if qualified in supported
+                        and candidate_file != context_file
                         and language_lookup.get(qualified) == "scala"
                         and (owner := parent_lookup.get(qualified))
-                        and qualified.rpartition(".")[0]
-                        not in inheritance.ancestors(caller_class)
+                        and qualified.rpartition(".")[0] not in ancestors
                         and not scala.imports_member(
                             raw_imports.get(context_file, {}).values(),
                             candidate_file, owner, bare_name,

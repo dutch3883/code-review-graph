@@ -54,8 +54,11 @@
   the whole package. Importing a class puts none of its methods in scope: a call with no
   receiver (`validate(1)`) binds through an import only to a top-level definition, to an
   imported class (`Page(1)`, `new Page(1)`), to a member the file imports
-  (`import app.model.Fixtures.fixture`, `import app.model.Fixtures.*`) or to a member of
-  a class the caller's class inherits from. A Scala file without a package clause is
+  (`import app.model.Fixtures.fixture`, `import app.model.Fixtures.*`) or to a method of
+  an ancestor of the caller's class, and that only when the ancestor's file is the
+  caller's own file or one it imports. A call in a nested class, under a self-type, or
+  after `import Fixtures.*` written once the object itself is imported stays unbound. A
+  Scala file without a package clause is
   import evidence for no file, so `import helpers` in another language never means a
   Scala `object helpers`. A renamed import (`import app.model.{Color as Paint}`,
   `Color => Paint`) used to lose the name and point at the package; it now names

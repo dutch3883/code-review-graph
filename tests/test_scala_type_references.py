@@ -776,6 +776,19 @@ def test_a_type_whose_file_is_removed_and_added_again_keeps_its_references(tmp_p
     assert _importers(tmp_path, "model/Color.scala::Color") == _COLOR_IMPORTERS
 
 
+def test_a_type_whose_file_the_store_removes_keeps_its_references_once_read_again(tmp_path):
+    _build_committed(tmp_path, {"model/Color.scala": _COLOR, **_COLOR_USERS})
+    store, _ = _get_store(repo_root=str(tmp_path))
+    try:
+        assert store.remove_files_permanently([_absolute(tmp_path, "model/Color.scala")]) == 1
+    finally:
+        store.close()
+
+    _update(tmp_path, {"model/Color.scala": _COLOR + "\nclass Tint\n"})
+
+    assert _referrers(tmp_path, "model/Color.scala::Color") == _ALL_COLOR_USERS
+
+
 def test_a_type_whose_file_moves_within_its_package_keeps_its_references(tmp_path):
     _build_committed(tmp_path, {"model/Color.scala": _COLOR, **_COLOR_USERS})
 
