@@ -878,6 +878,14 @@ def _claimed_owner(edge_extra: dict) -> Optional[str]:
     return owner if dot and owner else None
 
 
+def _named_owner(edge_extra: dict) -> Optional[str]:
+    """The type a call's receiver names outright, as in ``Outer.Inner.create(1)``."""
+    owner = edge_extra.get("receiver_type")
+    if edge_extra.get("receiver_resolution") != "class_receiver" or not isinstance(owner, str):
+        return None
+    return owner
+
+
 def _same_owner(parent_name: Optional[str], owner: str) -> bool:
     """Can a method whose class is *parent_name* be the one *owner* named?
 
@@ -3688,7 +3696,7 @@ class GraphStore:
             # ``unresolved_targets`` and this fallback never sees the edge.
             return bool(parent_name)
         if "receiver_binding" not in edge_extra:
-            owner = _claimed_owner(edge_extra)
+            owner = _claimed_owner(edge_extra) or _named_owner(edge_extra)
             if (
                 owner is None
                 and edge_extra.get("receiver_resolution") == "typed_receiver_unresolved"
@@ -4847,14 +4855,12 @@ class GraphStore:
                             and parent_lookup.get(qualified)
                             and language_lookup.get(qualified) == "go"
                         ]
-                receiver = edge_extra.get("receiver")
-                if len(supported) > 1 and isinstance(receiver, str) and receiver:
-                    # ``Kind.parse(v)`` beside an imported ``parse``: of the
-                    # methods the file can reach, the receiver names its owner.
+                named_owner = _named_owner(edge_extra)
+                if named_owner is not None:
                     supported = [
                         qualified for qualified in supported
-                        if _same_owner(parent_lookup.get(qualified), receiver)
-                    ] or supported
+                        if _same_owner(parent_lookup.get(qualified), named_owner)
+                    ]
                 ambiguous_files = ambiguous_import_targets.get(context_file, set())
                 ambiguity_supported = [
                     qualified

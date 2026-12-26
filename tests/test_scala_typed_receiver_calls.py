@@ -212,7 +212,7 @@ class Service {{
 
     bare = _call_from(edges, "Service.untyped", "refresh")
     assert bare.target == "refresh"
-    assert bare.extra == {"receiver": "made"}
+    assert bare.extra == {"receiver": "made", "receiver_binding": "unknown"}
 
 
 _PAGE = """\
@@ -251,7 +251,6 @@ object Report {
     ("Report.onCall", "map"),
     ("Report.onParens", "map"),
     ("Report.onBlock", "map"),
-    ("Report.onPath", "of"),
 ])
 def test_a_call_on_an_unnamed_receiver_is_marked_as_one(caller, method):
     edge = _call_from(_parse(_REPORT), caller, method)
@@ -329,3 +328,123 @@ class Holder {
 
     assert _callers(tmp_path, "Holder.scala", "Holder.update") == set()
     assert _callers(tmp_path, "Extra.scala", "Extra.update") == set()
+
+
+_THINGS = """\
+package app.model
+
+object Filter {
+  def make(n: Int): Int = n
+  def empty: Int = 0
+}
+
+object Outer {
+  object Inner {
+    def create(n: Int): Int = n
+  }
+}
+
+enum Kind { case A, B }
+
+object Kind {
+  def parse(s: String): Int = 1
+}
+
+class Page {
+  def map(f: Int => Int): Page = this
+  def claim(n: Int): Int = n
+}
+"""
+
+_NAMED = """\
+package app.use
+
+import app.model.{{Filter, Kind, Outer}}
+{declared}
+object Report {{
+  def onOther() = Ref.make(1)
+  def onOtherPath() = Ref.Inner.make(1)
+  def onOtherOuter() = Other.Inner.create(1)
+  def onUndeclared() = Cache.empty
+  def onUndeclaredCall() = Cache.make(1)
+  def onOwner() = Filter.make(1)
+  def onPath() = Outer.Inner.create(1)
+  def onCompanion() = Kind.parse("a")
+}}
+"""
+
+
+def test_a_path_of_type_names_is_the_receiver_whose_last_name_owns_the_member():
+    edge = _call_from(_parse(_NAMED.format(declared="")), "Report.onPath", "create")
+
+    assert edge.target == "create"
+    assert edge.extra == {
+        "receiver": "Outer.Inner",
+        "receiver_type": "Outer.Inner",
+        "receiver_resolution": "class_receiver",
+    }
+
+
+@pytest.mark.parametrize("declared", ["", "object Ref { }"])
+def test_a_call_on_a_named_object_is_a_call_to_a_member_of_that_object_only(
+    tmp_path, declared,
+):
+    _build(tmp_path, {
+        "Things.scala": _THINGS, "Report.scala": _NAMED.format(declared=declared),
+    })
+
+    assert _callers(tmp_path, "Things.scala", "Filter.make") == {"Report.onOwner"}
+    assert _callers(tmp_path, "Things.scala", "Filter.empty") == set()
+    assert _callers(tmp_path, "Things.scala", "Outer.Inner.create") == {"Report.onPath"}
+    assert _callers(tmp_path, "Things.scala", "Kind.parse") == {"Report.onCompanion"}
+
+
+_VALUES = """\
+package app.use
+
+import app.model.Page
+
+class Calls {
+  def claim(n: Int): Int = n
+  def onForeign(xs: List[Int]) = xs.map(_ + 1)
+  def onLocal() = {
+    val made = build()
+    made.claim(1)
+  }
+  def onLambda() = items.foreach(i => i.claim(1))
+  def onPattern(x: Any) = x match { case found => found.claim(1) }
+  def onTyped(p: Page) = p.claim(1)
+  def onSelf() = this.claim(1)
+}
+"""
+
+
+@pytest.mark.parametrize("caller, receiver", [
+    ("Calls.onForeign", "xs"),
+    ("Calls.onLocal", "made"),
+    ("Calls.onLambda", "i"),
+    ("Calls.onPattern", "found"),
+])
+def test_a_call_on_a_value_without_a_repository_type_is_marked_as_unknown(caller, receiver):
+    (edge,) = [
+        edge for edge in _parse(_VALUES)
+        if edge.source.endswith(f"::{caller}") and edge.extra.get("receiver") == receiver
+    ]
+
+    assert "::" not in edge.target
+    assert edge.extra == {"receiver": receiver, "receiver_binding": "unknown"}
+
+
+def test_a_call_on_a_value_with_a_declared_type_is_not_marked_as_unknown():
+    edges = _parse(_VALUES)
+
+    assert "receiver_binding" not in _call_from(edges, "Calls.onTyped", "claim").extra
+    assert _call_from(edges, "Calls.onSelf", "claim").target == f"{_FILE}::Calls.claim"
+
+
+def test_a_call_on_a_value_is_a_call_to_a_method_of_its_declared_type_only(tmp_path):
+    _build(tmp_path, {"Things.scala": _THINGS, "Calls.scala": _VALUES})
+
+    assert _callers(tmp_path, "Things.scala", "Page.claim") == {"Calls.onTyped"}
+    assert _callers(tmp_path, "Things.scala", "Page.map") == set()
+    assert _callers(tmp_path, "Calls.scala", "Calls.claim") == {"Calls.onSelf"}

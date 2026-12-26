@@ -4315,6 +4315,10 @@ _POWERSHELL_SCOPE_RE = re.compile(r"^(?:global|local|private|script):", re.IGNOR
 _TYPED_READ_KEY = "__crg_typed_read__:"
 
 
+#: ``Outer.Inner``: a path of type names, which says whose member is called.
+_SCALA_TYPE_PATH = re.compile(r"[A-Z]\w*(?:\.[A-Z]\w*)+")
+
+
 def _typed_read_key(node) -> str:
     return f"{_TYPED_READ_KEY}{node.start_byte}:{node.end_byte}"
 
@@ -4954,6 +4958,8 @@ class CodeParser:
             )
             if test_file:
                 edges = self._mark_java_unknown_test_receivers(edges)
+        if language == "scala":
+            edges = self._mark_scala_untyped_value_receivers(edges)
 
         # Generate TESTED_BY edges: when a test function calls a production
         # function, create an edge from the production function back to the test.
@@ -9340,6 +9346,7 @@ class CodeParser:
                                 language == "java"
                                 and self._java_same_package_file(receiver, file_path)
                             )
+                            or language == "scala"
                         ):
                             type_name = receiver
                             evidence = "class_receiver"
@@ -9361,6 +9368,14 @@ class CodeParser:
                         key = (position, receiver, method)
                         if target:
                             targets[key] = (target, type_name, evidence)
+                        elif (
+                            evidence == "class_receiver"
+                            and language == "scala"
+                            and not is_read
+                        ):
+                            # ``Ref.make(1)`` names its owner, declared here or
+                            # not: an imported ``Filter.make`` is not it.
+                            targets[key] = (None, type_name, evidence)
                         elif (
                             evidence == "typed_receiver"
                             and language in self._UNRESOLVED_TYPE_LANGUAGES
@@ -18905,9 +18920,12 @@ class CodeParser:
             if method is None:
                 return None, None
             method_name = method.text.decode("utf-8", errors="replace")
-            if receiver is None or receiver.type != "identifier":
+            if receiver is None:
                 return None, method_name
-            return receiver.text.decode("utf-8", errors="replace"), method_name
+            receiver_name = receiver.text.decode("utf-8", errors="replace")
+            if receiver.type == "identifier" or _SCALA_TYPE_PATH.fullmatch(receiver_name):
+                return receiver_name, method_name
+            return None, method_name
 
         # ``client.m[T](c)`` leaves its one edge from the ``generic_function``.
         if language == "scala" and node.type in ("call_expression", "generic_function"):
@@ -23761,6 +23779,27 @@ class CodeParser:
                     edge.extra.get("receiver")
                     or edge.extra.get("receiver_form") == "expression"
                 )
+                and "receiver_type" not in edge.extra
+            ):
+                edge.extra = {**edge.extra, "receiver_binding": "unknown"}
+        return edges
+
+    @staticmethod
+    def _mark_scala_untyped_value_receivers(edges: list[EdgeInfo]) -> list[EdgeInfo]:
+        """Stop a Scala call on a value of no known type matching by name alone.
+
+        ``xs.map(f)`` on a ``List``, or on a ``val`` with no declared type, would
+        otherwise bind to ``map`` in the caller's file or in any file it imports.
+        """
+        for edge in edges:
+            receiver = edge.extra.get("receiver")
+            if (
+                edge.kind == "CALLS"
+                and "::" not in edge.target
+                # ``mutable.HashMap(1)`` names a type; its qualifier is a package.
+                and not edge.target[:1].isupper()
+                and receiver
+                and receiver not in ("this", "super")
                 and "receiver_type" not in edge.extra
             ):
                 edge.extra = {**edge.extra, "receiver_binding": "unknown"}

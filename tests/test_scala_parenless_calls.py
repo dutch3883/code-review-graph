@@ -573,9 +573,10 @@ _REPO_RECEIVER = {
     "receiver_resolution": "typed_receiver",
 }
 
+_UNTYPED_RECEIVER = {"receiver": "users", "receiver_binding": "unknown"}
 _SAMPLE_CALLS = [
-    ("InMemoryRepo.findById", "get", 18, {"receiver": "users"}),
-    ("InMemoryRepo.save", "put", 21, {"receiver": "users"}),
+    ("InMemoryRepo.findById", "get", 18, _UNTYPED_RECEIVER),
+    ("InMemoryRepo.save", "put", 21, _UNTYPED_RECEIVER),
     ("InMemoryRepo.save", "println", 22, {}),
     ("UserService.apply", "UserService", 34, {}),
     ("UserService.createUser", "User", 26, {}),
