@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 from collections import defaultdict, deque
+from itertools import chain
 from pathlib import Path
 from typing import Any
 
@@ -1388,7 +1389,10 @@ def query_graph(
 
         elif pattern == "references_to":
             seen_reference_sources: set[str] = set()
-            for e in store.iter_edges_by_target(qn):
+            reference_targets = store.scala_type_identities(node) if node else [qn]
+            for e in chain.from_iterable(
+                store.iter_edges_by_target(identity) for identity in reference_targets
+            ):
                 if e.kind != "REFERENCES":
                     continue
                 source = lookup_node(e.source_qualified)
@@ -1566,7 +1570,12 @@ def query_graph(
             if node is not None and node.language == "scala":
                 by_name, by_package = store.scala_import_targets(node)
                 for import_target in [*sorted(by_name), *sorted(by_package)]:
-                    for e in store.iter_edges_by_target(import_target):
+                    imports = store.iter_edges_by_target(import_target)
+                    if import_target in by_name:
+                        imports = chain(
+                            imports, store.iter_scala_member_imports(import_target),
+                        )
+                    for e in imports:
                         if e.kind != "IMPORTS_FROM":
                             continue
                         if e.source_qualified in seen_importers:

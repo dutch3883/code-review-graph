@@ -55,7 +55,7 @@ from .constants import (
     release_os_memory,
 )
 from .errors import GraphStoreError, is_lock_error
-from .inheritance import InheritanceIndex
+from .inheritance import SCALA_TYPE_REFERENCE, InheritanceIndex
 from .migrations import (
     LATEST_VERSION,
     TARGET_RESOLUTION_EXPR,
@@ -140,6 +140,15 @@ def _ambiguous_collision_extra(extra: dict, base: str, candidates: list[str]) ->
         "confidence_tier": _COLLISION_AMBIGUOUS_TIER,
     })
     return marked
+
+
+def _is_scala_type_reference(extra: Optional[dict]) -> bool:
+    """Is this a use of a Scala type, which a class and its companion object share?
+
+    The two are one type under one name in one file, so that name is no
+    ambiguity for the use: it stays on the first of them.
+    """
+    return bool(extra) and extra.get("reference_form") == SCALA_TYPE_REFERENCE
 
 
 def _bound_collision_extra(extra: dict) -> dict:
@@ -1813,7 +1822,7 @@ class GraphStore:
                 candidates = cache[endpoint]
             if len(candidates) == 1:
                 resolved.append(candidates[0])
-            elif index == called:
+            elif index == called and not _is_scala_type_reference(extra):
                 resolved.append(_plain_collision_name(endpoint))
                 extra = _ambiguous_collision_extra(extra or {}, endpoint, candidates)
             else:
@@ -1911,8 +1920,11 @@ class GraphStore:
                     f"FROM edges WHERE kind = ? AND {column} = ? AND {other} != ?",
                     (kind, base, base),
                 ).fetchall():
-                    if row["id"] not in handled:
-                        settle(row, column, _load_collision_extra(row["extra"]), base)
+                    if row["id"] in handled:
+                        continue
+                    extra = _load_collision_extra(row["extra"])
+                    if not _is_scala_type_reference(extra):
+                        settle(row, column, extra, base)
 
         if not updates:
             return 0
@@ -2326,7 +2338,10 @@ class GraphStore:
             # A recursive call inside a collided definition resolves to that
             # definition, the one whose lines hold the call.
             target = source
-        elif target_candidates and edge.kind in _COLLISION_CALL_KINDS:
+        elif (
+            target_candidates and edge.kind in _COLLISION_CALL_KINDS
+            and not _is_scala_type_reference(edge.extra)
+        ):
             # Nothing at the call says which definition it means, and the
             # first one is no better a guess than the rest.
             return EdgeInfo(
@@ -3728,7 +3743,49 @@ class GraphStore:
         # context. Fill it fresh here so a write that bypassed the store's
         # invalidation (a resolver using the raw connection) is never missed.
         self._drop_bare_endpoint_context()
+        self._bind_scala_type_references()
         return self._resolve_bare_endpoints("CALLS", "target_qualified")
+
+    def _bind_scala_type_references(self) -> None:
+        """Point each use of a Scala type at the type its file means, or drop it.
+
+        A use that names no type of the graph, or one of two, is no reference:
+        a type is never chosen by its name alone.
+        """
+        conn = self._conn
+        unbound = conn.execute(
+            "SELECT id, target_qualified, file_path FROM edges "
+            "WHERE kind = 'REFERENCES' AND target_qualified NOT LIKE '%::%' "
+            "AND extra LIKE ?",
+            (f'%"{SCALA_TYPE_REFERENCE}"%',),
+        ).fetchall()
+        if not unbound:
+            return
+        _, _, import_targets, _, _, _, raw_imports, _ = (
+            self._get_bare_endpoint_context(conn)
+        )
+        inheritance = InheritanceIndex(conn, import_targets, raw_imports)
+        bound: list[tuple[str, int]] = []
+        dropped: list[tuple[int]] = []
+        for edge in unbound:
+            declaration = inheritance.resolve_scala_type(
+                edge["target_qualified"], edge["file_path"],
+            )
+            if declaration is None:
+                dropped.append((edge["id"],))
+            else:
+                bound.append((declaration, edge["id"]))
+        self._begin_immediate()
+        try:
+            conn.executemany(
+                "UPDATE edges SET target_qualified = ? WHERE id = ?", bound,
+            )
+            conn.executemany("DELETE FROM edges WHERE id = ?", dropped)
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        self._drop_networkx_cache()
 
     # -- Target-resolution certainty --------------------------------------
 
@@ -5086,6 +5143,28 @@ class GraphStore:
             (name,),
         ).fetchall()
         return [self._row_to_node(r) for r in rows]
+
+    def scala_type_identities(self, node: GraphNode) -> list[str]:
+        """The nodes that are one Scala type: a class and its companion object.
+
+        A use of either is recorded on the first; both answer with it.
+        """
+        if node.language != "scala" or node.kind != "Class":
+            return [node.qualified_name]
+        return self._stored_identity_candidates(
+            self._collision_base(node.qualified_name),
+        )
+
+    def iter_scala_member_imports(self, type_import: str) -> Iterator[GraphEdge]:
+        """Yield imports of a Scala type's members: ``<type>.RED``, ``<type>.*``."""
+        # "/" sorts right after ".": the range is every target starting "<type>.".
+        rows = self._conn.execute(
+            "SELECT * FROM edges WHERE kind = 'IMPORTS_FROM' "
+            "AND target_qualified >= ? AND target_qualified < ? ORDER BY id",
+            (f"{type_import}.", f"{type_import}/"),
+        )
+        for row in rows:
+            yield self._row_to_edge(row)
 
     def scala_import_targets(self, node: GraphNode) -> tuple[set[str], set[str]]:
         """IMPORTS_FROM targets that import a Scala node: (by name, by package).

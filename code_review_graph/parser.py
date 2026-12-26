@@ -45,6 +45,7 @@ from .constants import (
 )
 from .custom_languages import CustomLanguage, load_custom_languages
 from .helm import VALUES_LINE_KEY, template_values_line
+from .inheritance import SCALA_TYPE_REFERENCE
 from .npm_alias_resolver import NpmAliasResolver
 
 try:
@@ -3511,6 +3512,69 @@ def _scala_imports(node) -> list[tuple[str, Optional[str]]]:
     return imports
 
 
+# Types every Scala file sees without an import (``scala``, ``Predef``,
+# ``java.lang``): never worth an edge the build would only delete.
+_SCALA_UNIMPORTED_TYPES = frozenset({
+    "Any", "AnyRef", "AnyVal", "Array", "BigDecimal", "BigInt", "Boolean", "Byte",
+    "Char", "Double", "Either", "Exception", "Float", "Function", "IndexedSeq",
+    "Int", "Integer", "Iterable", "Iterator", "Left", "List", "Long", "Map", "Nil",
+    "None", "Nothing", "Null", "Numeric", "Object", "Option", "Ordering",
+    "PartialFunction", "Product", "Range", "Right", "RuntimeException", "Seq",
+    "Serializable", "Set", "Short", "Some", "String", "StringBuilder", "Throwable",
+    "Tuple", "Unit", "Vector",
+})
+
+_SCALA_TYPE_USE_NODES = frozenset({
+    "type_identifier", "stable_identifier", "field_expression",
+})
+
+_SCALA_TYPE_PARAMETER_OWNERS = frozenset({
+    "class_definition", "trait_definition", "enum_definition", "type_definition",
+    "function_definition", "function_declaration", "extension_definition",
+    "given_definition",
+})
+
+
+def _scala_type_parameter_in_scope(node, name: bytes) -> bool:
+    ancestor = node.parent
+    while ancestor is not None:
+        if ancestor.type in _SCALA_TYPE_PARAMETER_OWNERS:
+            for child in ancestor.children:
+                if child.type != "type_parameters":
+                    continue
+                for parameter in child.named_children:
+                    declared = (
+                        parameter if parameter.type == "identifier"
+                        else parameter.child_by_field_name("name")
+                    )
+                    if declared is not None and declared.text == name:
+                        return True
+        ancestor = ancestor.parent
+    return False
+
+
+def _scala_type_member_import(target: str) -> Optional[str]:
+    """The type whose members an import brings in: ``pkg.Color.RED`` -> ``pkg.Color``.
+
+    Packages are lower case by convention, so a capitalised owner is a type.
+    """
+    owner = target.rpartition(".")[0]
+    return owner if owner.rpartition(".")[2][:1].isupper() else None
+
+
+def _one_scala_type_reference_per_source(edges: list[EdgeInfo]) -> list[EdgeInfo]:
+    seen: set[tuple[str, str]] = set()
+    kept: list[EdgeInfo] = []
+    for edge in edges:
+        if edge.extra.get("reference_form") == SCALA_TYPE_REFERENCE:
+            key = (edge.source, edge.target)
+            if key in seen:
+                continue
+            seen.add(key)
+        kept.append(edge)
+    return kept
+
+
 def file_hash(path: Path) -> str:
     """SHA-256 hash of file contents."""
     return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -4842,6 +4906,8 @@ class CodeParser:
 
         if language == "elixir":
             nodes, edges = self._merge_elixir_clauses(nodes, edges)
+        if language == "scala":
+            edges = _one_scala_type_reference_per_source(edges)
         if language == "ruby" and test_file:
             edges = self._apply_ruby_test_receivers(
                 edges, self._collect_ruby_test_receivers(tree.root_node),
@@ -13620,6 +13686,13 @@ class CodeParser:
                     import_map, defined_names,
                 )
 
+            if language == "scala" and node_type in _SCALA_TYPE_USE_NODES:
+                self._extract_scala_type_reference(
+                    child, node_type, file_path, edges,
+                    enclosing_class, enclosing_func,
+                    import_map, defined_names,
+                )
+
             # --- Value references (function-as-value in maps, arrays, args) ---
             self._extract_value_references(
                 child, node_type, source, language, file_path, edges,
@@ -18304,6 +18377,18 @@ class CodeParser:
                 line=spec.line,
                 extra={**csharp_extra, **extra},
             ))
+            member_owner = (
+                _scala_type_member_import(spec.module) if language == "scala" else None
+            )
+            if member_owner:
+                edges.append(EdgeInfo(
+                    kind="REFERENCES",
+                    source=file_path,
+                    target=member_owner,
+                    file_path=file_path,
+                    line=spec.line,
+                    extra={"reference_form": SCALA_TYPE_REFERENCE},
+                ))
         return bool(specs)
 
     def _resolve_import_target(
@@ -20315,6 +20400,76 @@ class CodeParser:
             line=child.start_point[0] + 1,
         )
 
+    def _extract_scala_type_reference(
+        self,
+        child,
+        node_type: str,
+        file_path: str,
+        edges: list[EdgeInfo],
+        enclosing_class: Optional[str],
+        enclosing_func: Optional[str],
+        import_map: Optional[dict[str, str]],
+        defined_names: Optional[set[str]],
+    ) -> None:
+        """Emit a ``REFERENCES`` edge for a Scala type used as ``: X``, ``[X]`` or ``X.member``.
+
+        A type of this file is named at once. An imported one keeps the full
+        name its import gave, any other its bare name: the build binds both by
+        package (``GraphStore._bind_scala_type_references``).
+        """
+        parent = child.parent
+        if parent is None:
+            return
+        if node_type == "type_identifier":
+            if parent.type == "stable_type_identifier":
+                return
+            if parent.type == "type_definition":
+                declared = parent.child_by_field_name("name")
+                if declared is not None and declared.start_byte == child.start_byte:
+                    return
+            # INHERITS covers the base; its type arguments are still uses.
+            heritage = parent.parent if parent.type == "generic_type" else parent
+            if heritage is not None and heritage.type == "extends_clause":
+                return
+            name_node = child
+        else:
+            name_node = child.children[0]
+            if name_node.type != "identifier":
+                return
+            # ``X.method(...)`` is already a CALLS edge with receiver ``X``.
+            if parent.type in ("call_expression", "generic_function"):
+                function = parent.child_by_field_name("function")
+                if function is not None and function.start_byte == child.start_byte:
+                    return
+        name = name_node.text.decode("utf-8", errors="replace")
+        if not name[:1].isupper():
+            return
+        if defined_names and name in defined_names:
+            target = self._qualify(name, file_path, None)
+        elif import_map and name in import_map:
+            target = import_map[name]
+        elif name in _SCALA_UNIMPORTED_TYPES:
+            return
+        else:
+            target = name
+        if _scala_type_parameter_in_scope(child, name_node.text):
+            return
+
+        if enclosing_func:
+            source = self._qualify(enclosing_func, file_path, enclosing_class)
+        elif enclosing_class:
+            source = self._qualify(enclosing_class, file_path, None)
+        else:
+            source = file_path
+        edges.append(EdgeInfo(
+            kind="REFERENCES",
+            source=source,
+            target=target,
+            file_path=file_path,
+            line=child.start_point[0] + 1,
+            extra={"reference_form": SCALA_TYPE_REFERENCE},
+        ))
+
     def _extract_value_references(
         self,
         child,
@@ -20455,12 +20610,19 @@ class CodeParser:
             target = name if beyond_class else self._qualify(
                 name, file_path, enclosing_class,
             )
+        extra: dict[str, Any] = {}
+        if language == "scala" and target == name and name in import_map:
+            # A Scala import names no file: its full name is bound by package
+            # after the build, like any other use of the type.
+            target = import_map[name]
+            extra["reference_form"] = SCALA_TYPE_REFERENCE
         edges.append(EdgeInfo(
             kind="REFERENCES",
             source=caller,
             target=target,
             file_path=file_path,
             line=line,
+            extra=extra,
         ))
 
     # Bodies whose own statements can define a function the rest of the body
@@ -22655,6 +22817,12 @@ class CodeParser:
             local_name = alias.strip() if separator else original.rsplit(".", 1)[-1]
             if local_name:
                 import_map[local_name] = original.strip()
+
+        elif language == "scala":
+            for target, alias in _scala_imports(node):
+                local_name = alias or target.rpartition(".")[2]
+                if local_name != "*":
+                    import_map[local_name] = target
 
         elif language == "php":
             import_map.update(self._php_import_bindings(node))

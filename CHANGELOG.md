@@ -4,6 +4,16 @@
 
 ### Fixed
 
+- Scala: a use of a type is recorded, so `references_to` a Scala type answers. `c: Color`,
+  `List[Color]`, `extends Base[Color]`, `Color.RED`, `case Color.RED` and `case c: Color`
+  are each one REFERENCES edge from the enclosing function (else the class, else the
+  file) to `Color`; an enum case is not a node of its own. The type is the one the file
+  means: declared in the file, imported by name (renamed or not), declared in the file's
+  own package, or in a package it imports wholesale, in that order. A use that names no
+  type of the repository, or one of two, leaves no edge, so a same-named type of another
+  package is never credited. A class and its companion object answer `references_to` with
+  the same rows. `import app.model.Color.RED` and `import app.model.Color.*` count as
+  importing and using `Color`. Graphs built earlier need a full rebuild to gain the edges.
 - Scala: an import is linked to the package that declares what it names. A Scala file
   now records the package it declares (`package a` then `package b` is `a.b`; a
   `package object` counts), so `importers_of` a Scala type lists the files that import it

@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from typing import Optional
+from typing import Iterable, Optional
 
 #: Languages where a class has one superclass and its other parents are
 #: interfaces. A parent the graph cannot name is then taken to be an interface
@@ -34,6 +34,12 @@ from typing import Optional
 _SINGLE_SUPERCLASS = frozenset({
     "java", "csharp", "typescript", "tsx", "javascript", "php",
 })
+
+#: ``reference_form`` of a REFERENCES edge the parser wrote for a use of a
+#: Scala type, to be bound by ``InheritanceIndex.resolve_scala_type``.
+SCALA_TYPE_REFERENCE = "scala_type"
+
+_SCALA_EMPTY_PACKAGE = frozenset({""})
 
 #: How far up a chain to walk before giving up.
 _MAX_DEPTH = 32
@@ -92,6 +98,9 @@ class InheritanceIndex:
         self._by_name: dict[str, list[str]] = {}
         self._java_fqcn: dict[str, Optional[str]] = {}
         self._java_package: dict[str, str] = {}
+        # (file, outer class, name) -> its nodes: a class and its companion
+        # object are two nodes with one name.
+        scala_types: dict[tuple[str, str, str], list[str]] = {}
         for row in conn.execute(
             "SELECT qualified_name, name, file_path, parent_name, language, extra "
             "FROM nodes WHERE kind = 'Class'"
@@ -104,6 +113,10 @@ class InheritanceIndex:
                 _is_interface(language, extra),
             )
             self._by_name.setdefault(row["name"], []).append(qualified)
+            if language == "scala":
+                scala_types.setdefault(
+                    (row["file_path"], row["parent_name"] or "", row["name"]), [],
+                ).append(qualified)
             package = extra.get("java_package")
             if language == "java" and isinstance(package, str) and package:
                 self._java_package.setdefault(row["file_path"], package)
@@ -115,15 +128,22 @@ class InheritanceIndex:
                 )
 
         self._php_namespaces: dict[str, set[str]] = {}
+        self._scala_packages: dict[str, set[str]] = {}
         for row in conn.execute(
             "SELECT file_path, extra FROM nodes "
-            "WHERE kind = 'File' AND extra LIKE '%\"php_namespaces\"%'"
+            "WHERE kind = 'File' AND (extra LIKE '%\"php_namespaces\"%' "
+            "OR extra LIKE '%\"scala_packages\"%')"
         ):
-            declared = _load_extra(row["extra"]).get("php_namespaces")
-            if isinstance(declared, list):
-                self._php_namespaces[row["file_path"]] = {
-                    ns for ns in declared if isinstance(ns, str) and ns
-                }
+            extra = _load_extra(row["extra"])
+            for key, declaring in (
+                ("php_namespaces", self._php_namespaces),
+                ("scala_packages", self._scala_packages),
+            ):
+                declared = extra.get(key)
+                if isinstance(declared, list):
+                    declaring[row["file_path"]] = {
+                        ns for ns in declared if isinstance(ns, str) and ns
+                    }
         # ``App\Mail\Mailer`` -> its class node, like ``_java_fqcn``.
         self._php_fqn: dict[str, Optional[str]] = {}
         for qualified, (name, file_path, language, _) in self._classes.items():
@@ -132,6 +152,23 @@ class InheritanceIndex:
             for namespace in self._php_namespaces.get(file_path, ()):
                 fqn = f"{namespace}\\{name}"
                 self._php_fqn[fqn] = qualified if fqn not in self._php_fqn else None
+
+        # ``app.model.Color`` -> its class node, like ``_java_fqcn``. A file
+        # without a package clause declares into the empty package.
+        self._scala_fqcn: dict[str, Optional[str]] = {}
+        # A class or its companion object -> the one node that stands for both.
+        self._scala_type: dict[str, str] = {}
+        for (file_path, outer, name), declarations in scala_types.items():
+            # The node stored first keeps the plain name, which sorts first.
+            standing = min(declarations)
+            for qualified in declarations:
+                self._scala_type[qualified] = standing
+            nested_name = f"{outer}.{name}" if outer else name
+            for package in self._scala_packages.get(file_path, _SCALA_EMPTY_PACKAGE):
+                fqcn = f"{package}.{nested_name}" if package else nested_name
+                self._scala_fqcn[fqcn] = (
+                    standing if fqcn not in self._scala_fqcn else None
+                )
 
         # (class, method name) -> the method node. A method's qualified name is
         # ``<file>::<parent_name>.<name>``, so its class is everything before
@@ -239,6 +276,57 @@ class InheritanceIndex:
                     & namespaces
                 ])
         return None
+
+    def resolve_scala_type(self, written: str, context_file: str) -> Optional[str]:
+        """The one Scala class *written* means in *context_file*, by package.
+
+        Scala scoping, nearest first: the file, an import by name, the file's
+        package, a wildcard import. *written* with a dot is the full name an
+        import gave. A step that names the type ends the search, even when the
+        type is outside the graph or declared twice.
+        """
+        packages = self._scala_packages.get(context_file, _SCALA_EMPTY_PACKAGE)
+        if "." in written:
+            return self._scala_declaration(written, packages)
+        same_file = [
+            self._scala_type[c] for c in self._by_name.get(written, ())
+            if self._classes[c][1] == context_file and c in self._scala_type
+        ]
+        if same_file:
+            return self._only(same_file)
+        imports = self._raw_imports.get(context_file, {})
+        full_name = imports.get(written)
+        if full_name is not None:
+            return self._scala_declaration(full_name, packages)
+        in_package = [
+            self._scala_fqcn[fqcn]
+            for fqcn in (f"{p}.{written}" if p else written for p in packages)
+            if fqcn in self._scala_fqcn
+        ]
+        if in_package:
+            return self._only(in_package)
+        return self._only([
+            declared
+            for target in imports if target.endswith(".*")
+            if (declared := self._scala_declaration(f"{target[:-2]}.{written}", packages))
+        ])
+
+    def _scala_declaration(self, dotted: str, packages: Iterable[str]) -> Optional[str]:
+        """The class *dotted* names, absolutely or from inside one of *packages*.
+
+        ``import model.Color`` written in ``app.use`` can mean ``app.model.Color``.
+        """
+        if dotted in self._scala_fqcn:
+            return self._scala_fqcn[dotted]
+        relative: list[str] = []
+        for package in packages:
+            while package:
+                found = self._scala_fqcn.get(f"{package}.{dotted}")
+                if found:
+                    relative.append(found)
+                    break
+                package = package.rpartition(".")[0]
+        return self._only(relative)
 
     def inherited_method(self, class_name: str, method: str) -> Optional[str]:
         """The ancestor method a call to *method* on *class_name* runs, if sure.
