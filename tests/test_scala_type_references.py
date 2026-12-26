@@ -11,6 +11,7 @@ Scala type answered nothing. Each use is now one REFERENCES edge, bound to the t
 the file's imports and package mean, never to a type that only shares the name.
 """
 
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -86,12 +87,9 @@ def _file_extra(source: str) -> dict:
     return next(n.extra for n in nodes if n.kind == "File")
 
 
-def _imports(source: str) -> list[tuple[str, str | None]]:
+def _imports(source: str) -> list[str]:
     _, edges = CodeParser().parse_bytes(Path("/repo/Main.scala"), source.encode("utf-8"))
-    return [
-        (e.target, e.extra.get("scala_alias"))
-        for e in edges if e.kind == "IMPORTS_FROM"
-    ]
+    return [e.target for e in edges if e.kind == "IMPORTS_FROM"]
 
 
 def _build(root: Path, files: dict[str, str]) -> None:
@@ -136,23 +134,32 @@ def test_a_file_without_a_package_clause_records_none():
     assert "scala_packages" not in _file_extra("class A\n")
 
 
+@pytest.mark.parametrize("source, enclosing", [
+    ("package app\npackage use\n\nclass A\n", ["app"]),
+    ("package app\npackage use\npackage deep\n\nclass A\n", ["app.use", "app"]),
+    ("package outer {\n  package inner {\n    class A\n  }\n}\n", ["outer"]),
+    ("package app.use\n\nclass A\n", None),
+])
+def test_the_file_node_records_the_outer_packages_a_chained_clause_keeps_in_scope(
+    source, enclosing,
+):
+    assert _file_extra(source).get("scala_enclosing_packages") == enclosing
+
+
 @pytest.mark.parametrize("statement, imports", [
-    ("import app.model.Color", [("app.model.Color", None)]),
-    ("import app.model.{Color, Shape}",
-     [("app.model.Color", None), ("app.model.Shape", None)]),
-    ("import app.model.{\n  Color,\n  Shape\n}",
-     [("app.model.Color", None), ("app.model.Shape", None)]),
+    ("import app.model.Color", ["app.model.Color"]),
+    ("import app.model.{Color, Shape}", ["app.model.Color", "app.model.Shape"]),
+    ("import app.model.{\n  Color,\n  Shape\n}", ["app.model.Color", "app.model.Shape"]),
     ("import app.model.{Color as Paint, Shape => Form, Size}",
-     [("app.model.Color", "Paint"), ("app.model.Shape", "Form"), ("app.model.Size", None)]),
-    ("import app.model.Color as Tint", [("app.model.Color", "Tint")]),
-    ("import app.a.X, app.b.Y", [("app.a.X", None), ("app.b.Y", None)]),
-    ("import app.c.{P, Q}, app.d.*",
-     [("app.c.P", None), ("app.c.Q", None), ("app.d.*", None)]),
-    ("import app.model.*", [("app.model.*", None)]),
-    ("import app.old._", [("app.old.*", None)]),
-    ("import app.model.{Color, *}", [("app.model.Color", None), ("app.model.*", None)]),
-    ("import app.model.{Hidden => _, *}", [("app.model.*", None)]),
-    ("import app.model.given", [("app.model.*", None)]),
+     ["app.model.Color", "app.model.Shape", "app.model.Size"]),
+    ("import app.model.Color as Tint", ["app.model.Color"]),
+    ("import app.a.X, app.b.Y", ["app.a.X", "app.b.Y"]),
+    ("import app.c.{P, Q}, app.d.*", ["app.c.P", "app.c.Q", "app.d.*"]),
+    ("import app.model.*", ["app.model.*"]),
+    ("import app.old._", ["app.old.*"]),
+    ("import app.model.{Color, *}", ["app.model.Color", "app.model.*"]),
+    ("import app.model.{Hidden => _, *}", ["app.model.*"]),
+    ("import app.model.given", ["app.model.*"]),
 ])
 def test_each_import_shape_names_what_it_imports(statement, imports):
     assert _imports(f"package app.use\n\n{statement}\n\nclass A\n") == imports
@@ -199,7 +206,7 @@ def test_a_changed_file_reaches_the_files_importing_from_its_package(tmp_path):
     assert "OtherColor.scala" not in impacted
 
 
-def test_import_evidence_names_the_files_declaring_an_imported_package(tmp_path):
+def test_import_evidence_names_the_files_declaring_what_is_imported(tmp_path):
     _build(tmp_path, {
         **_REPO,
         "use/TwoWildcards.scala": (
@@ -215,8 +222,10 @@ def test_import_evidence_names_the_files_declaring_an_imported_package(tmp_path)
     finally:
         store.close()
 
+    neighbour = _absolute(tmp_path, "model/Neighbour.scala")
     assert shapes in imported_files[_absolute(tmp_path, "use/Plain.scala")]
-    assert shapes in imported_files[_absolute(tmp_path, "use/Wildcard.scala")]
+    assert neighbour not in imported_files[_absolute(tmp_path, "use/Plain.scala")]
+    assert {shapes, neighbour} <= imported_files[_absolute(tmp_path, "use/Wildcard.scala")]
     assert other_shapes not in imported_files[_absolute(tmp_path, "use/Plain.scala")]
     assert imported_files[_absolute(tmp_path, "use/OtherColor.scala")] >= {other_shapes}
     assert shapes not in imported_files[_absolute(tmp_path, "use/OtherColor.scala")]
@@ -364,7 +373,7 @@ def test_a_use_that_two_types_could_answer_references_neither(tmp_path):
     assert _unbound_references(tmp_path, "Color") == []
 
 
-def test_a_use_of_a_type_from_outside_the_repository_leaves_no_edge(tmp_path):
+def test_a_use_of_a_type_from_outside_the_repository_answers_for_no_type(tmp_path):
     _build(tmp_path, {
         "other/Shapes.scala": _OTHER_SHAPES,
         "use/Outside.scala": (
@@ -376,12 +385,20 @@ def test_a_use_of_a_type_from_outside_the_repository_leaves_no_edge(tmp_path):
     assert _referrers(tmp_path, "other/Shapes.scala::Color") == set()
     assert _unbound_references(tmp_path, "Color") == []
     assert _unbound_references(tmp_path, "vendor.paint.Color") == []
+    assert _stored_references(tmp_path) == {
+        ("use/Outside.scala::Outside", "vendor.paint.Color"),
+        ("use/Unknown.scala::Unknown", "Color"),
+    }
+    store, _ = _get_store(repo_root=str(tmp_path))
+    try:
+        assert store.count_unresolved_call_sites({"Color"}) == 0
+    finally:
+        store.close()
 
 
 @pytest.mark.parametrize("source", [
     "class Painter {\n  def paint[Color](c: Color): Color = c\n}\n",
     "class Painter[Color](val c: Color)\n",
-    "class Painter {\n  def paint(s: String): Option[Int] = None\n}\n",
     "class Painter extends Base with Mixin\n",
     "class Painter {\n  def paint() = Color.valueOf(\"RED\")\n}\n",
 ])
@@ -474,4 +491,334 @@ def test_a_java_import_of_a_scala_type_is_evidence_for_its_file(tmp_path):
 
     imported = imported_files[_absolute(tmp_path, "client/Client.java")]
     assert _absolute(tmp_path, "model/Shapes.scala") in imported
+    assert _absolute(tmp_path, "model/Neighbour.scala") not in imported
     assert _absolute(tmp_path, "other/Shapes.scala") not in imported
+
+
+def _stored_references(root: Path) -> set[tuple[str, str]]:
+    prefix = root.resolve().as_posix() + "/"
+    store, _ = _get_store(repo_root=str(root))
+    try:
+        return {
+            (row[0].removeprefix(prefix), row[1].removeprefix(prefix))
+            for row in store._conn.execute(
+                "SELECT source_qualified, target_qualified FROM edges "
+                "WHERE kind = 'REFERENCES'",
+            )
+        }
+    finally:
+        store.close()
+
+
+def _call_targets(root: Path, caller: str) -> set[str]:
+    prefix = root.resolve().as_posix() + "/"
+    store, _ = _get_store(repo_root=str(root))
+    try:
+        return {
+            row[0].removeprefix(prefix)
+            for row in store._conn.execute(
+                "SELECT target_qualified FROM edges "
+                "WHERE kind = 'CALLS' AND source_qualified = ?",
+                (_absolute(root, caller),),
+            )
+        }
+    finally:
+        store.close()
+
+
+def _commit(root: Path) -> None:
+    for args in (["add", "-A"], ["commit", "-qm", "change", "--allow-empty"]):
+        subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+            cwd=root, check=True, capture_output=True,
+        )
+
+
+def _build_committed(root: Path, files: dict[str, str]) -> None:
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True, capture_output=True)
+    for rel, text in files.items():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    _commit(root)
+    assert build_or_update_graph(full_rebuild=True, repo_root=str(root))["status"] == "ok"
+
+
+def _update(root: Path, files: dict[str, str | None]) -> None:
+    """Write *files* (``None`` removes one) and update only what changed since the commit."""
+    for rel, text in files.items():
+        path = root / rel
+        if text is None:
+            path.unlink()
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+    assert build_or_update_graph(repo_root=str(root), base="HEAD")["status"] == "ok"
+    _commit(root)
+
+
+def test_importing_one_type_leaves_the_rest_of_its_package_out_of_scope(tmp_path):
+    _build(tmp_path, {
+        "model/Color.scala": "package app.model\n\nclass Color\n",
+        "model/Other.scala": (
+            "package app.model\n\nobject Other {\n  def render(): Unit = ()\n}\n\n"
+            "object Free {\n  def helper(): Int = 1\n}\n"
+        ),
+        "use/A.scala": (
+            "package app.use\n\nimport app.model.Color\n\n"
+            "class A(c: Color) {\n  def go(): Int = {\n    render()\n    helper()\n  }\n}\n"
+        ),
+        "client/J.java": (
+            "package client;\n\nimport app.model.Color;\n\n"
+            "public class J {\n  void f() { render(); }\n}\n"
+        ),
+    })
+
+    assert _call_targets(tmp_path, "use/A.scala::A.go") == {"render", "helper"}
+    assert _call_targets(tmp_path, "client/J.java::J.f") == {"render"}
+
+
+@pytest.mark.parametrize("statement", [
+    "import app.model.Color.RED", "import app.model.Color.*",
+])
+def test_importing_the_members_of_a_type_is_evidence_for_its_file_alone(tmp_path, statement):
+    _build(tmp_path, {
+        **_REPO,
+        "use/Cases.scala": f"package app.use\n\n{statement}\n\nclass Cases\n",
+    })
+
+    store, _ = _get_store(repo_root=str(tmp_path))
+    try:
+        imported_files, _, _ = store._import_evidence()
+    finally:
+        store.close()
+
+    assert imported_files[_absolute(tmp_path, "use/Cases.scala")] == {
+        "app.model.Color." + statement.rpartition(".")[2],
+        _absolute(tmp_path, "model/Shapes.scala"),
+    }
+
+
+_COLOR = "package app.model\n\nclass Color\n"
+_COLOR_USERS = {
+    "model/Neighbour.scala": "package app.model\n\nclass Neighbour(val c: Color)\n",
+    "use/Plain.scala": (
+        "package app.use\n\nimport app.model.Color\n\nclass Plain(val c: Color)\n"
+    ),
+    "use/Wild.scala": "package app.use\n\nimport app.model.*\n\nclass Wild(val c: Color)\n",
+}
+_ALL_COLOR_USERS = {
+    "model/Neighbour.scala::Neighbour", "use/Plain.scala::Plain", "use/Wild.scala::Wild",
+}
+_COLOR_IMPORTERS = {"use/Plain.scala": None, "use/Wild.scala": "app.model"}
+
+
+def test_a_type_added_after_its_users_were_parsed_is_referenced_by_them(tmp_path):
+    _build_committed(tmp_path, _COLOR_USERS)
+
+    _update(tmp_path, {"model/Color.scala": _COLOR})
+
+    assert _referrers(tmp_path, "model/Color.scala::Color") == _ALL_COLOR_USERS
+    assert _importers(tmp_path, "model/Color.scala::Color") == _COLOR_IMPORTERS
+
+
+def test_a_type_renamed_away_and_back_keeps_its_references(tmp_path):
+    _build_committed(tmp_path, {"model/Color.scala": _COLOR, **_COLOR_USERS})
+
+    _update(tmp_path, {"model/Color.scala": "package app.model\n\nclass Colour\n"})
+
+    assert _referrers(tmp_path, "model/Color.scala::Colour") == set()
+    assert {target for _, target in _stored_references(tmp_path)} == {
+        "Color", "app.model.Color",
+    }
+
+    _update(tmp_path, {"model/Color.scala": _COLOR})
+
+    assert _referrers(tmp_path, "model/Color.scala::Color") == _ALL_COLOR_USERS
+    assert _importers(tmp_path, "model/Color.scala::Color") == _COLOR_IMPORTERS
+
+
+@pytest.mark.parametrize("moved_to, removed", [
+    ("model/Color.scala", None),
+    ("other/Color.scala", "model/Color.scala"),
+])
+def test_a_type_moved_to_another_package_is_referenced_only_through_the_new_one(
+    tmp_path, moved_to, removed,
+):
+    _build_committed(tmp_path, {"model/Color.scala": _COLOR, **_COLOR_USERS})
+    moved = {moved_to: "package app.other\n\nclass Color\n"}
+    if removed:
+        moved[removed] = None
+
+    _update(tmp_path, moved)
+
+    assert _referrers(tmp_path, f"{moved_to}::Color") == set()
+    assert _importers(tmp_path, f"{moved_to}::Color") == {}
+
+    _update(tmp_path, {
+        "use/Plain.scala": (
+            "package app.use\n\nimport app.other.Color\n\nclass Plain(val c: Color)\n"
+        ),
+    })
+
+    assert _referrers(tmp_path, f"{moved_to}::Color") == {"use/Plain.scala::Plain"}
+    assert _importers(tmp_path, f"{moved_to}::Color") == {"use/Plain.scala": None}
+
+
+def test_a_user_that_drops_its_use_stops_referencing_the_type(tmp_path):
+    _build_committed(tmp_path, {"model/Color.scala": _COLOR, **_COLOR_USERS})
+
+    _update(tmp_path, {
+        "use/Plain.scala": "package app.use\n\nimport app.model.Color\n\nclass Plain\n",
+    })
+
+    assert _referrers(tmp_path, "model/Color.scala::Color") == (
+        _ALL_COLOR_USERS - {"use/Plain.scala::Plain"}
+    )
+    assert _importers(tmp_path, "model/Color.scala::Color") == _COLOR_IMPORTERS
+
+
+def test_editing_the_file_of_a_type_keeps_the_references_of_other_files(tmp_path):
+    _build_committed(tmp_path, {"model/Color.scala": _COLOR, **_COLOR_USERS})
+
+    _update(tmp_path, {"model/Color.scala": _COLOR + "\nclass Extra(val c: Color)\n"})
+
+    assert _referrers(tmp_path, "model/Color.scala::Color") == (
+        _ALL_COLOR_USERS | {"model/Color.scala::Extra"}
+    )
+    assert _importers(tmp_path, "model/Color.scala::Color") == _COLOR_IMPORTERS
+
+
+def test_a_second_candidate_added_later_unbinds_the_use_it_makes_ambiguous(tmp_path):
+    _build_committed(tmp_path, {
+        "model/Color.scala": _COLOR,
+        "use/Both.scala": (
+            "package app.use\n\nimport app.model.*\nimport app.other.*\n\n"
+            "class Both(val c: Color)\n"
+        ),
+    })
+    assert _referrers(tmp_path, "model/Color.scala::Color") == {"use/Both.scala::Both"}
+
+    _update(tmp_path, {"other/Color.scala": "package app.other\n\nclass Color\n"})
+
+    assert _referrers(tmp_path, "model/Color.scala::Color") == set()
+    assert _referrers(tmp_path, "other/Color.scala::Color") == set()
+
+    _update(tmp_path, {"other/Color.scala": None})
+
+    assert _referrers(tmp_path, "model/Color.scala::Color") == {"use/Both.scala::Both"}
+
+
+def test_a_graph_built_before_packages_were_recorded_is_reread_by_the_next_update(tmp_path):
+    _build_committed(tmp_path, {"model/Color.scala": _COLOR, **_COLOR_USERS})
+    store, _ = _get_store(repo_root=str(tmp_path))
+    try:
+        store._conn.execute(
+            "UPDATE nodes SET extra = json_remove(extra, '$.scala_packages') "
+            "WHERE kind = 'File'",
+        )
+        store._conn.execute("DELETE FROM edges WHERE kind = 'REFERENCES'")
+        store._conn.execute(
+            "DELETE FROM metadata WHERE key = 'scala_package_identity_version'",
+        )
+        store._conn.commit()
+    finally:
+        store.close()
+    assert _referrers(tmp_path, "model/Color.scala::Color") == set()
+
+    _update(tmp_path, {})
+
+    assert _referrers(tmp_path, "model/Color.scala::Color") == _ALL_COLOR_USERS
+    assert _importers(tmp_path, "model/Color.scala::Color") == _COLOR_IMPORTERS
+
+
+def test_a_renamed_import_leaves_the_original_name_to_the_other_rules(tmp_path):
+    _build(tmp_path, {
+        "model/Color.scala": _COLOR,
+        "use/Color.scala": "package app.use\n\nclass Color\n",
+        "use/U.scala": (
+            "package app.use\n\nimport app.model.{Color as Paint}\n\n"
+            "class U {\n  def f(c: Color): Unit = ()\n  def g(p: Paint): Unit = ()\n}\n"
+        ),
+    })
+
+    assert _referrers(tmp_path, "use/Color.scala::Color") == {"use/U.scala::U.f"}
+    assert _referrers(tmp_path, "model/Color.scala::Color") == {"use/U.scala::U.g"}
+
+
+def test_a_type_named_like_a_built_in_is_referenced_by_package(tmp_path):
+    _build(tmp_path, {
+        "model/Product.scala": "package app.model\n\ncase class Product(id: Int)\n",
+        "model/Cart.scala": (
+            "package app.model\n\nclass Cart {\n  def add(p: Product): Unit = ()\n}\n"
+        ),
+        "use/W.scala": "package app.use\n\nimport app.model.*\n\nclass W(val p: Product)\n",
+        "use/E.scala": (
+            "package app.use\n\nimport app.model.Product\n\nclass E(val p: Product)\n"
+        ),
+    })
+
+    assert _referrers(tmp_path, "model/Product.scala::Product") == {
+        "model/Cart.scala::Cart.add", "use/W.scala::W", "use/E.scala::E",
+    }
+
+
+def test_a_built_in_type_leaves_no_edge_behind(tmp_path):
+    _build(tmp_path, {
+        "use/Painter.scala": (
+            "package app.use\n\n"
+            "class Painter {\n  def paint(s: String): Option[Int] = None\n}\n"
+        ),
+    })
+
+    assert _stored_references(tmp_path) == set()
+
+
+def test_a_chained_package_clause_sees_the_types_of_the_outer_package(tmp_path):
+    _build(tmp_path, {
+        "app/Base.scala": "package app\n\nclass Base\n",
+        "app/use/Chained.scala": "package app\npackage use\n\nclass Chained(val b: Base)\n",
+        "app/use/Single.scala": "package app.use\n\nclass Single(val b: Base)\n",
+    })
+
+    assert _referrers(tmp_path, "app/Base.scala::Base") == {"app/use/Chained.scala::Chained"}
+
+
+def test_the_nearer_package_of_a_chain_hides_the_outer_one(tmp_path):
+    _build(tmp_path, {
+        "app/Base.scala": "package app\n\nclass Base\n",
+        "app/use/Base.scala": "package app.use\n\nclass Base\n",
+        "app/use/Chained.scala": "package app\npackage use\n\nclass Chained(val b: Base)\n",
+    })
+
+    assert _referrers(tmp_path, "app/Base.scala::Base") == set()
+    assert _referrers(tmp_path, "app/use/Base.scala::Base") == {
+        "app/use/Chained.scala::Chained",
+    }
+
+
+def test_a_wildcard_import_outranks_the_own_package_of_other_files(tmp_path):
+    _build(tmp_path, {
+        "model/Color.scala": _COLOR,
+        "use/Color.scala": "package app.use\n\nclass Color\n",
+        "use/U.scala": "package app.use\n\nimport app.model.*\n\nclass U(val c: Color)\n",
+        "use/V.scala": "package app.use\n\nclass V(val c: Color)\n",
+    })
+
+    assert _referrers(tmp_path, "model/Color.scala::Color") == {"use/U.scala::U"}
+    assert _referrers(tmp_path, "use/Color.scala::Color") == {"use/V.scala::V"}
+
+
+def test_an_unbound_use_of_a_type_is_no_route_to_a_type_of_that_name(tmp_path):
+    _build(tmp_path, {
+        "other/Shapes.scala": _OTHER_SHAPES,
+        "use/Unknown.scala": "package app.use\n\nclass Unknown(val c: Color)\n",
+    })
+
+    result = query_graph(
+        "path_to", _absolute(tmp_path, "use/Unknown.scala::Unknown"),
+        repo_root=str(tmp_path), to=_absolute(tmp_path, "other/Shapes.scala::Color"),
+    )
+
+    assert result["status"] == "ok", result
+    assert result["results"] == []

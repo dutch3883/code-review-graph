@@ -1058,15 +1058,12 @@ class _ImportSpec(NamedTuple):
 
     ``context`` says when the import does not run as the file loads. See
     ``IMPORT_CONTEXT_KEY``. ``None`` means it does.
-
-    ``alias`` is the local name a renaming import gives what it imports.
     """
 
     module: str
     line: int
     form: Optional[str] = None
     context: Optional[str] = None
-    alias: Optional[str] = None
 
 
 class _GoModule(NamedTuple):
@@ -3420,13 +3417,16 @@ def _csharp_namespaces(root_node) -> list[str]:
     return namespaces
 
 
-def _scala_packages(scope, package: str = "") -> list[str]:
-    """Packages a Scala scope declares members in, in source order.
+def _scala_packages(scope, package: str = "") -> tuple[list[str], list[str]]:
+    """Packages a Scala scope declares members in, and the outer ones still in scope.
 
-    ``package a`` followed by ``package b`` puts what follows in ``a.b``, and
-    a ``package object`` is itself a member of the package around it.
+    ``package a`` followed by ``package b`` puts what follows in ``a.b`` and
+    keeps the members of ``a`` visible, which ``package a.b`` does not. A
+    ``package object`` is itself a member of the package around it. Declared
+    packages are in source order, outer ones nearest first.
     """
     declared: list[str] = []
+    enclosing: list[str] = []
 
     def declare(name: str) -> None:
         if name and name not in declared:
@@ -3438,6 +3438,8 @@ def _scala_packages(scope, package: str = "") -> list[str]:
 
     for child in scope.named_children:
         if child.type == "package_clause":
+            if package and package not in enclosing:
+                enclosing.insert(0, package)
             name = qualify(next(
                 c for c in child.children if c.type == "package_identifier"
             ))
@@ -3447,8 +3449,10 @@ def _scala_packages(scope, package: str = "") -> list[str]:
             if body is None:
                 package = name
             else:
-                for nested in _scala_packages(body, name):
+                nested_declared, nested_enclosing = _scala_packages(body, name)
+                for nested in nested_declared:
                     declare(nested)
+                enclosing[:0] = [e for e in nested_enclosing if e not in enclosing]
         elif child.type == "package_object":
             declare(package)
             declare(qualify(next(
@@ -3456,7 +3460,7 @@ def _scala_packages(scope, package: str = "") -> list[str]:
             )))
         elif child.type not in ("import_declaration", "comment", "block_comment"):
             declare(package)
-    return declared
+    return declared, enclosing
 
 
 _SCALA_RENAMED_IMPORT_TYPES = ("as_renamed_identifier", "arrow_renamed_identifier")
@@ -3511,18 +3515,6 @@ def _scala_imports(node) -> list[tuple[str, Optional[str]]]:
     end_path()
     return imports
 
-
-# Types every Scala file sees without an import (``scala``, ``Predef``,
-# ``java.lang``): never worth an edge the build would only delete.
-_SCALA_UNIMPORTED_TYPES = frozenset({
-    "Any", "AnyRef", "AnyVal", "Array", "BigDecimal", "BigInt", "Boolean", "Byte",
-    "Char", "Double", "Either", "Exception", "Float", "Function", "IndexedSeq",
-    "Int", "Integer", "Iterable", "Iterator", "Left", "List", "Long", "Map", "Nil",
-    "None", "Nothing", "Null", "Numeric", "Object", "Option", "Ordering",
-    "PartialFunction", "Product", "Range", "Right", "RuntimeException", "Seq",
-    "Serializable", "Set", "Short", "Some", "String", "StringBuilder", "Throwable",
-    "Tuple", "Unit", "Vector",
-})
 
 _SCALA_TYPE_USE_NODES = frozenset({
     "type_identifier", "stable_identifier", "field_expression",
@@ -4856,9 +4848,11 @@ class CodeParser:
         # Scala: an import names a package member, never a file, so the
         # declared package is what links the import back to this file.
         if language == "scala":
-            scala_packages = _scala_packages(tree.root_node)
+            scala_packages, scala_enclosing_packages = _scala_packages(tree.root_node)
             if scala_packages:
                 file_extra["scala_packages"] = scala_packages
+            if scala_enclosing_packages:
+                file_extra["scala_enclosing_packages"] = scala_enclosing_packages
         nodes.append(NodeInfo(
             kind="File",
             name=file_path_str,
@@ -18367,8 +18361,6 @@ class CodeParser:
                 extra[IMPORT_SCOPE_KEY] = scope
             if spec.context:
                 extra[IMPORT_CONTEXT_KEY] = spec.context
-            if spec.alias:
-                extra["scala_alias"] = spec.alias
             edges.append(EdgeInfo(
                 kind="IMPORTS_FROM",
                 source=file_path,
@@ -20414,8 +20406,8 @@ class CodeParser:
         """Emit a ``REFERENCES`` edge for a Scala type used as ``: X``, ``[X]`` or ``X.member``.
 
         A type of this file is named at once. An imported one keeps the full
-        name its import gave, any other its bare name: the build binds both by
-        package (``GraphStore._bind_scala_type_references``).
+        name its import gave, any other its bare name, a built-in one included:
+        the build binds them by package (``GraphStore._bind_scala_type_references``).
         """
         parent = child.parent
         if parent is None:
@@ -20448,8 +20440,6 @@ class CodeParser:
             target = self._qualify(name, file_path, None)
         elif import_map and name in import_map:
             target = import_map[name]
-        elif name in _SCALA_UNIMPORTED_TYPES:
-            return
         else:
             target = name
         if _scala_type_parameter_in_scope(child, name_node.text):
@@ -26411,8 +26401,8 @@ class CodeParser:
         line = node.start_point[0] + 1
         if language == "scala":
             return [
-                _ImportSpec(target, line, context=context, alias=alias)
-                for target, alias in _scala_imports(node)
+                _ImportSpec(target, line, context=context)
+                for target, _ in _scala_imports(node)
             ]
         specs = [
             _ImportSpec(module, line, context=context)

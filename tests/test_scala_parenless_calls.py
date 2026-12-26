@@ -321,7 +321,9 @@ def test_an_unproven_read_is_no_route_before_postprocessing(tmp_path):
 
     assert result["status"] == "ok", result
     # The declared type of ``u`` is a route to ``User``; the read is not one.
-    assert [step["kind"] for step in result["results"]] == ["REFERENCES", "CONTAINS"]
+    kinds = [step["kind"] for step in result["results"]]
+    assert kinds == ["REFERENCES", "CONTAINS"]
+    assert "CALLS" not in kinds
 
 
 @pytest.mark.parametrize("line", [

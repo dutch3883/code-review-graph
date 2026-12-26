@@ -8,12 +8,16 @@
   `List[Color]`, `extends Base[Color]`, `Color.RED`, `case Color.RED` and `case c: Color`
   are each one REFERENCES edge from the enclosing function (else the class, else the
   file) to `Color`; an enum case is not a node of its own. The type is the one the file
-  means: declared in the file, imported by name (renamed or not), declared in the file's
-  own package, or in a package it imports wholesale, in that order. A use that names no
-  type of the repository, or one of two, leaves no edge, so a same-named type of another
-  package is never credited. A class and its companion object answer `references_to` with
-  the same rows. `import app.model.Color.RED` and `import app.model.Color.*` count as
-  importing and using `Color`. Graphs built earlier need a full rebuild to gain the edges.
+  means: declared in the file, imported by name (under the name the import gives it),
+  in a package it imports wholesale, declared in the file's own package, or in an outer
+  package that a chained `package a` / `package b` keeps in scope, in that order. A use
+  that names no type of the repository, or one of two, stays in the graph unbound and
+  answers for no type, so a same-named type of another package is never credited; every
+  update decides each use again, so a type added, renamed back or moved after its users
+  were read is picked up without a rebuild. A built-in name such as `String` leaves no
+  edge unless a type of the repository in scope carries that name. A class and its
+  companion object answer `references_to` with the same rows. `import app.model.Color.RED`
+  and `import app.model.Color.*` count as importing and using `Color`.
 - Scala: an import is linked to the package that declares what it names. A Scala file
   now records the package it declares (`package a` then `package b` is `a.b`; a
   `package object` counts), so `importers_of` a Scala type lists the files that import it
@@ -22,10 +26,13 @@
   does the same for every top-level declaration of the file. A changed Scala file now
   reaches its importers in the impact radius. All three used to answer nothing, because
   the import edge keeps its dotted text and nothing said which file declares the package.
-  A renamed import (`import app.model.{Color as Paint}`, `Color => Paint`) used to lose the
-  name and point at the package; it now names `app.model.Color` and keeps the alias.
-  `import a.X, b.Y` used to become one target `a.X.b.Y`; it is now two. Graphs built
-  before this need a full rebuild to record the packages.
+  An import of one name (`import app.model.Color`, also from a Java file) puts only the
+  files declaring that name in scope for a bare call; only `import app.model.*` brings
+  the whole package. A renamed import (`import app.model.{Color as Paint}`,
+  `Color => Paint`) used to lose the name and point at the package; it now names
+  `app.model.Color`. `import a.X, b.Y` used to become one target `a.X.b.Y`; it is now
+  two. A graph built earlier needs no rebuild: the first `update` reads every Scala file
+  again, once.
 - Go: a local bound from a call that returns several values (`c, err := NewClient()`,
   `c, _ := newClient(t)`, `var c, err = NewClient()`, `if c, err := NewClient(); ...`)
   now takes the type the function declares at that position, so `c.Refresh()` binds to
