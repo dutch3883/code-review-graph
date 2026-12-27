@@ -4,6 +4,20 @@
 
 ### Fixed
 
+- Scala: a member read without parentheses is a use of the member, so `callers_of` a
+  `def entries` with no parameter list lists its readers. It was recorded only for a
+  value with a declared type (`api.entries` on `api: Api`). Now `Registry.entries` on a
+  named object binds to the member of the one `Registry` the file's package and imports
+  mean, a companion object included. A bare `entries` binds when the file imports the
+  member (`import pkg.Registry.entries`, `import pkg.Registry.*` or `._`), or when it is
+  read inside the class, trait or object that declares it. The edge is `CALLS` with
+  `call_syntax: parenless`. A name alone binds nothing: an object of the same name in a
+  package the file does not see, a same-named member of another object, a member that
+  takes parameters, and `import pkg.Registry` followed by a bare `entries` leave no
+  edge, and a parameter, local, lambda parameter or pattern variable of that name hides
+  the member. Not bound: a bare read of a member the owner only inherits, a bare read
+  in a `val` initializer of the owner, and a read whose member is added later, until
+  the reading file is parsed again.
 - Scala: a call on a receiver that has no name (`rows.filter(p).map(f)`,
   `message.text.map(f)`, `make().update(1)`, a call on a block or a
   parenthesised result) is no longer bound by its bare method name. With imports now

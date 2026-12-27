@@ -902,6 +902,51 @@ def _same_owner(parent_name: Optional[str], owner: str) -> bool:
     return have[-depth:] == want[-depth:]
 
 
+def _scala_members_read(
+    edge_extra: dict,
+    name: str,
+    members: list[tuple[str, str]],
+    parent_lookup: dict[str, str | None],
+    reader_class: str,
+    reader_file: str,
+    imports: dict[str, str],
+    declarations: ScalaDeclarations,
+) -> list[str]:
+    """Which of *members* (qualified name, file) a Scala read without ``()`` names.
+
+    ``value.name`` reads a member of the value's declared type. ``Obj.name`` reads a
+    member of the one declaration the file's package and imports make of ``Obj``. A
+    bare ``name`` reads a member of the reader's own class or one a member import
+    brings in. A member's name alone is never evidence.
+    """
+    named_owner = _named_owner(edge_extra)
+    if named_owner is not None:
+        head, dot, rest = named_owner.partition(".")
+        declaration = declarations.resolve_type(
+            f"{imports.get(head, head)}{dot}{rest}", reader_file, imports,
+        )
+        return [
+            qualified for qualified, _ in members
+            if qualified.rpartition(".")[0] == declaration
+        ]
+    receiver_type = edge_extra.get("receiver_type")
+    if receiver_type:
+        return [
+            qualified for qualified, _ in members
+            if _same_owner(parent_lookup[qualified], receiver_type)
+        ]
+    if _RECEIVER_EVIDENCE_KEYS.intersection(edge_extra):
+        return []
+    return [
+        qualified for qualified, member_file in members
+        if (owner := parent_lookup[qualified])
+        and (
+            (reader_class and qualified.rpartition(".")[0] == reader_class)
+            or declarations.imports_member(imports.values(), member_file, owner, name)
+        )
+    ]
+
+
 def _load_edge_extra(extra: Optional[str]) -> dict:
     """Parse one ``edges.extra`` value, treating anything unusable as empty."""
     try:
@@ -4791,12 +4836,16 @@ class GraphStore:
             class_backed: tuple[list[str], str | None] | None
             is_read = edge_extra.get(CALL_SYNTAX_KEY) == CALL_SYNTAX_PARENLESS
             if is_read:
-                receiver_type = edge_extra.get("receiver_type")
-                class_backed = [
-                    qualified for qualified, _ in candidates
-                    if receiver_type and qualified in parameterless
-                    and _same_owner(parent_lookup[qualified], receiver_type)
-                ], None
+                class_backed = _scala_members_read(
+                    edge_extra,
+                    bare_name,
+                    [candidate for candidate in candidates if candidate[0] in parameterless],
+                    parent_lookup,
+                    caller_class,
+                    context_file,
+                    raw_imports.get(context_file, {}),
+                    scala,
+                ), None
             else:
                 class_backed = None if go_own else self._class_backed_candidates(
                     edge_extra, bare_name, caller_class, caller_language, context_file,

@@ -4323,6 +4323,36 @@ def _typed_read_key(node) -> str:
     return f"{_TYPED_READ_KEY}{node.start_byte}:{node.end_byte}"
 
 
+_SCALA_MEMBER_WILDCARD_KEY = "__crg_scala_member_wildcard__"
+_SCALA_NAMING_FIELDS = ("name", "pattern", "field", "operator", "function")
+_SCALA_NAME_ONLY_PARENTS = frozenset({
+    "import_declaration", "namespace_selectors", "stable_identifier", "package_identifier",
+    "identifiers", "tuple_pattern", "case_class_pattern", "alternative_pattern",
+})
+
+
+def _is_scala_value_read(node) -> bool:
+    """Is this identifier read as a value: not declared, called, assigned or selected?"""
+    parent = node.parent
+    if parent is None or parent.type in _SCALA_NAME_ONLY_PARENTS:
+        return False
+    if parent.type == "assignment_expression" and parent.child_by_field_name("left") == node:
+        return False
+    return all(parent.child_by_field_name(field) != node for field in _SCALA_NAMING_FIELDS)
+
+
+def _scala_parameterless_members(owner, function_types: set[str]) -> set[str]:
+    """Names of the members of a class, trait or object declared with no parameter list."""
+    body = owner.child_by_field_name("body")
+    return {
+        name.text.decode("utf-8", errors="replace")
+        for member in (body.named_children if body is not None else ())
+        if member.type in function_types
+        and member.child_by_field_name("parameters") is None
+        and (name := member.child_by_field_name("name")) is not None
+    }
+
+
 class _TypedRead(NamedTuple):
     """How one grammar writes a member read that may be a call."""
 
@@ -9172,6 +9202,17 @@ class CodeParser:
         # them, so two such calls on one line are not taken for each other.
         expression_calls: dict[tuple[int, str], int] = {}
         container_targets: dict[tuple[int, str, str], tuple[Optional[str], str, str]] = {}
+        # Innermost last: the parameterless members of each Scala owner being walked.
+        scala_owner_members: list[set[str]] = []
+
+        def scala_member_in_scope(name: str) -> bool:
+            """Does the enclosing owner or a member import put *name* in scope?"""
+            if scala_owner_members and name in scala_owner_members[-1]:
+                return True
+            imported = import_map.get(name)
+            if imported is not None:
+                return _scala_type_member_import(imported) is not None
+            return _SCALA_MEMBER_WILDCARD_KEY in import_map
 
         def type_parameters() -> set[str]:
             """Every generic parameter name declared in the file, read once."""
@@ -9214,8 +9255,25 @@ class CodeParser:
                             type_name, getattr(type_name, "levels", 0) + 1,
                         )
                 class_bindings.update(fields)
+                if language == "scala":
+                    scala_owner_members.append(
+                        _scala_parameterless_members(node, function_types),
+                    )
                 for child in node.children:
                     walk(child, class_bindings, fields, depth + 1)
+                if language == "scala":
+                    scala_owner_members.pop()
+                return
+
+            if language == "scala" and node.type == "identifier":
+                name = node.text.decode("utf-8", errors="replace")
+                if (
+                    name not in bindings
+                    and _is_scala_value_read(node)
+                    and scala_member_in_scope(name)
+                ):
+                    # ``_extract_scala_bare_read`` emits only these reads.
+                    import_map[_typed_read_key(node)] = ""
                 return
 
             if node.type in function_types:
@@ -9368,11 +9426,7 @@ class CodeParser:
                         key = (position, receiver, method)
                         if target:
                             targets[key] = (target, type_name, evidence)
-                        elif (
-                            evidence == "class_receiver"
-                            and language == "scala"
-                            and not is_read
-                        ):
+                        elif evidence == "class_receiver" and language == "scala":
                             # ``Ref.make(1)`` names its owner, declared here or
                             # not: an imported ``Filter.make`` is not it.
                             targets[key] = (None, type_name, evidence)
@@ -9393,9 +9447,9 @@ class CodeParser:
                                 targets[key] = (
                                     None, base_type, "typed_receiver_unresolved",
                                 )
-                                if is_read:
-                                    # ``_extract_calls`` emits only these reads.
-                                    import_map[_typed_read_key(node)] = ""
+                        if is_read and key in targets:
+                            # ``_extract_calls`` emits only these reads.
+                            import_map[_typed_read_key(node)] = ""
                 elif method and language == "php" and node.type in (
                     "member_call_expression", "nullsafe_member_call_expression",
                 ):
@@ -13700,6 +13754,16 @@ class CodeParser:
                     child, node_type, file_path, edges,
                     enclosing_class, enclosing_func,
                     import_map, defined_names,
+                )
+
+            if (
+                language == "scala"
+                and node_type == "identifier"
+                and import_map
+                and _typed_read_key(child) in import_map
+            ):
+                self._extract_scala_bare_read(
+                    child, file_path, edges, enclosing_class, enclosing_func,
                 )
 
             # --- Value references (function-as-value in maps, arrays, args) ---
@@ -20483,6 +20547,33 @@ class CodeParser:
             extra={"reference_form": SCALA_TYPE_REFERENCE},
         ))
 
+    def _extract_scala_bare_read(
+        self,
+        child,
+        file_path: str,
+        edges: list[EdgeInfo],
+        enclosing_class: Optional[str],
+        enclosing_func: Optional[str],
+    ) -> None:
+        """Emit the read of a bare ``member`` its owner or a member import puts in scope.
+
+        The build binds it to a parameterless member on that evidence, or drops it.
+        """
+        if enclosing_func:
+            source = self._qualify(enclosing_func, file_path, enclosing_class)
+        elif enclosing_class:
+            source = self._qualify(enclosing_class, file_path, None)
+        else:
+            source = file_path
+        edges.append(EdgeInfo(
+            kind="CALLS",
+            source=source,
+            target=child.text.decode("utf-8", errors="replace"),
+            file_path=file_path,
+            line=child.start_point[0] + 1,
+            extra={CALL_SYNTAX_KEY: CALL_SYNTAX_PARENLESS, "source_offset": child.start_byte},
+        ))
+
     def _extract_value_references(
         self,
         child,
@@ -22836,6 +22927,8 @@ class CodeParser:
                 local_name = alias or target.rpartition(".")[2]
                 if local_name != "*":
                     import_map[local_name] = target
+                elif _scala_type_member_import(target):
+                    import_map[_SCALA_MEMBER_WILDCARD_KEY] = "1"
 
         elif language == "php":
             import_map.update(self._php_import_bindings(node))
