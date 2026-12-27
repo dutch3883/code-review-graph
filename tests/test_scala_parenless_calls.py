@@ -114,16 +114,23 @@ def test_callers_of_a_parameterless_def_declared_in_another_file(tmp_path):
     ]
 
 
-@pytest.mark.parametrize("service", [
-    "class S { def run(api: Api) = api.ensureConfigured }",
-    "class S { val api: Api = make(); def run = api.ensureConfigured }",
-    "class S { def run = { val api: Api = make(); api.ensureConfigured } }",
-    "class S(x: Int)(implicit api: Api) { def run = api.ensureConfigured }",
+@pytest.mark.parametrize(("service", "read_of_its_own_val"), [
+    ("class S { def run(api: Api) = api.ensureConfigured }", []),
+    (
+        "class S { val api: Api = make(); def run = api.ensureConfigured }",
+        [("S.run", "S.scala::S.api")],
+    ),
+    ("class S { def run = { val api: Api = make(); api.ensureConfigured } }", []),
+    ("class S(x: Int)(implicit api: Api) { def run = api.ensureConfigured }", []),
 ])
-def test_method_parameters_and_typed_vals_give_the_receiver_type(tmp_path, service):
+def test_method_parameters_and_typed_vals_give_the_receiver_type(
+    tmp_path, service, read_of_its_own_val,
+):
     _build(tmp_path, {"app/Api.scala": _API, "app/S.scala": service})
 
-    assert _parenless_edges(tmp_path) == [("S.run", "Api.scala::Api.ensureConfigured")]
+    assert _parenless_edges(tmp_path) == [
+        ("S.run", "Api.scala::Api.ensureConfigured"), *read_of_its_own_val,
+    ]
 
 
 @pytest.mark.parametrize("service", [
@@ -578,11 +585,11 @@ _SAMPLE_CALLS = [
     ("InMemoryRepo.findById", "get", 18, _UNTYPED_RECEIVER),
     ("InMemoryRepo.save", "put", 21, _UNTYPED_RECEIVER),
     ("InMemoryRepo.save", "println", 22, {}),
+    ("InMemoryRepo.users", "HashMap", 15, {"receiver": "mutable"}),
     ("UserService.apply", "UserService", 34, {}),
     ("UserService.createUser", "User", 26, {}),
     ("UserService.createUser", "Repository.save", 27, _REPO_RECEIVER),
     ("UserService.getUser", "Repository.findById", 31, _REPO_RECEIVER),
-    ("sample.scala", "HashMap", 15, {"receiver": "mutable"}),
 ]
 
 

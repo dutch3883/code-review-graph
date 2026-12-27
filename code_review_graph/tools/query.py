@@ -1135,6 +1135,7 @@ def query_graph(
         total_results = 0
         # Results matched by a name or an unpinned call, not a traced edge.
         inferred_results = 0
+        indirect_results = 0
         # (dedupe key, row, edge) for the call-site patterns, collected before
         # emission so repeats can be interleaved behind first sightings.
         call_sites: list[tuple[str, dict[str, Any], GraphEdge]] = []
@@ -1145,8 +1146,10 @@ def query_graph(
 
         def add_result(result: dict[str, Any], edge: Any | None = None) -> None:
             """Count every logical result but retain only the bounded prefix."""
-            nonlocal total_results, inferred_results
+            nonlocal total_results, inferred_results, indirect_results
             total_results += 1
+            if result.get("indirect"):
+                indirect_results += 1
             if result.get("inferred_by"):
                 inferred_results += 1
             if len(results) >= response_limit:
@@ -1826,6 +1829,11 @@ def query_graph(
             summary = (
                 f"Found {total_results} result(s) "
                 f"for {pattern}('{shown_target}')"
+            )
+        if indirect_results:
+            summary += (
+                f": {total_results - indirect_results} direct, {indirect_results} indirect "
+                "(tests of something it calls)"
             )
         if results_omitted:
             summary += f" — showing {len(results)}, {results_omitted} omitted"

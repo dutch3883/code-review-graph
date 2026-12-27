@@ -4,6 +4,20 @@
 
 ### Fixed
 
+- Scala: a member `val`, `lazy val`, `implicit val` or named `given` of a class, trait,
+  object or enum is a node of its owner, so `callers_of Registry.entries` and
+  `importers_of Registry.entries` answer for `val entries` as they do for `def entries`.
+  They answered "not found". The node is a `Function` with no parameter list, marked
+  `scala_kind` (`val`, `lazy_val` or `given`), and a read binds on the same evidence as
+  a read of a parameterless `def` (next entry). A call or read in the value's
+  initializer is made by the value, where it was made by the file or the class. A local
+  value, a class or case-class parameter, an abstract `val x: T`, a `var`, an unnamed
+  `given` and a pattern (`val (a, b) =`, `val a, b =`, `val Some(x) =`) are no nodes.
+  Dead code and flow entry points leave these nodes out: an implicit or given value is
+  used with no name written. A graph built before reads its Scala files again on the
+  next `update`.
+- `tests_for` says in its summary how many of the tests are direct and how many
+  indirect when any is indirect: "0 direct, 1 indirect (tests of something it calls)".
 - Scala: a member read without parentheses is a use of the member, so `callers_of` a
   `def entries` with no parameter list lists its readers. It was recorded only for a
   value with a declared type (`api.entries` on `api: Api`). Now `Registry.entries` on a
@@ -15,9 +29,8 @@
   package the file does not see, a same-named member of another object, a member that
   takes parameters, and `import pkg.Registry` followed by a bare `entries` leave no
   edge, and a parameter, local, lambda parameter or pattern variable of that name hides
-  the member. Not bound: a bare read of a member the owner only inherits, a bare read
-  in a `val` initializer of the owner, and a read whose member is added later, until
-  the reading file is parsed again.
+  the member. Not bound: a bare read of a member the owner only inherits, and a read
+  whose member is added later, until the reading file is parsed again.
 - Scala: a call on a receiver that has no name (`rows.filter(p).map(f)`,
   `message.text.map(f)`, `make().update(1)`, a call on a block or a
   parenthesised result) is no longer bound by its bare method name. With imports now

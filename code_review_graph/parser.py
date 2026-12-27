@@ -4341,16 +4341,62 @@ def _is_scala_value_read(node) -> bool:
     return all(parent.child_by_field_name(field) != node for field in _SCALA_NAMING_FIELDS)
 
 
+_SCALA_OWNER_TYPES = frozenset(_CLASS_TYPES["scala"])
+_SCALA_OWNER_BODIES = frozenset({"template_body", "enum_body"})
+
+
+def _scala_member_value(node) -> Optional[tuple[str, str]]:
+    """The name and ``scala_kind`` of a value a class, trait, object or enum declares.
+
+    ``val``, ``lazy val``, ``implicit val`` and a named ``given``, each binding one
+    identifier. A local value and a pattern such as ``val (a, b) =`` are not members.
+    """
+    if node.type == "val_definition":
+        name = node.child_by_field_name("pattern")
+        modifiers = next((child for child in node.children if child.type == "modifiers"), None)
+        lazy = modifiers is not None and b"lazy" in modifiers.text.split()
+        kind = "lazy_val" if lazy else "val"
+    elif node.type == "given_definition":
+        name = node.child_by_field_name("name")
+        kind = "given"
+    else:
+        return None
+    body = node.parent
+    if (
+        name is None
+        or name.type != "identifier"
+        or body is None
+        or body.type not in _SCALA_OWNER_BODIES
+        or body.parent is None
+        or body.parent.type not in _SCALA_OWNER_TYPES
+    ):
+        return None
+    return name.text.decode("utf-8", errors="replace"), kind
+
+
+class _ScalaMemberField(str):
+    """The declared type of a Scala member value, as a binding a bare read still names.
+
+    A parameter or local of the same name replaces it with a plain string, which hides
+    the member.
+    """
+
+
 def _scala_parameterless_members(owner, function_types: set[str]) -> set[str]:
     """Names of the members of a class, trait or object declared with no parameter list."""
     body = owner.child_by_field_name("body")
-    return {
-        name.text.decode("utf-8", errors="replace")
-        for member in (body.named_children if body is not None else ())
-        if member.type in function_types
-        and member.child_by_field_name("parameters") is None
-        and (name := member.child_by_field_name("name")) is not None
-    }
+    members: set[str] = set()
+    for member in body.named_children if body is not None else ():
+        value = _scala_member_value(member)
+        if value is not None:
+            members.add(value[0])
+        elif (
+            member.type in function_types
+            and member.child_by_field_name("parameters") is None
+            and (name := member.child_by_field_name("name")) is not None
+        ):
+            members.add(name.text.decode("utf-8", errors="replace"))
+    return members
 
 
 class _TypedRead(NamedTuple):
@@ -9268,7 +9314,7 @@ class CodeParser:
             if language == "scala" and node.type == "identifier":
                 name = node.text.decode("utf-8", errors="replace")
                 if (
-                    name not in bindings
+                    isinstance(bindings.get(name, _ScalaMemberField()), _ScalaMemberField)
                     and _is_scala_value_read(node)
                     and scala_member_in_scope(name)
                 ):
@@ -9660,6 +9706,8 @@ class CodeParser:
             name_node = node.child_by_field_name("name") or node.child_by_field_name("pattern")
             if name_node is not None and name_node.type == "identifier":
                 self._store_scala_binding(result, name_node, node.child_by_field_name("type"))
+                if _scala_member_value(node) is not None:
+                    result = {name: _ScalaMemberField(bound) for name, bound in result.items()}
             else:
                 result.update(self._scala_bound_names(name_node))
 
@@ -13699,6 +13747,12 @@ class CodeParser:
                     enclosing_class, enclosing_func,
                     import_map, defined_names, _depth,
                 )
+            ):
+                continue
+
+            if language == "scala" and self._extract_scala_member_value(
+                child, source, file_path, nodes, edges,
+                enclosing_class, enclosing_func, import_map, defined_names, _depth,
             ):
                 continue
 
@@ -20546,6 +20600,60 @@ class CodeParser:
             line=child.start_point[0] + 1,
             extra={"reference_form": SCALA_TYPE_REFERENCE},
         ))
+
+    def _extract_scala_member_value(
+        self,
+        child,
+        source: bytes,
+        file_path: str,
+        nodes: list[NodeInfo],
+        edges: list[EdgeInfo],
+        enclosing_class: Optional[str],
+        enclosing_func: Optional[str],
+        import_map: Optional[dict[str, str]],
+        defined_names: Optional[set[str]],
+        _depth: int,
+    ) -> bool:
+        """Make a member value a parameterless ``Function`` node of its owner.
+
+        A ``val`` and a ``def`` with no parameter list are read the same way, so one
+        node kind answers ``callers_of`` for both; ``scala_kind`` tells them apart.
+        Returns True when *child* was a member value, its initializer walked as its body.
+        """
+        value = _scala_member_value(child)
+        if value is None or not enclosing_class or enclosing_func:
+            return False
+        name, scala_kind = value
+        return_type = child.child_by_field_name("type") or child.child_by_field_name(
+            "return_type",
+        )
+        nodes.append(NodeInfo(
+            kind="Function",
+            name=name,
+            file_path=file_path,
+            line_start=child.start_point[0] + 1,
+            line_end=child.end_point[0] + 1,
+            language="scala",
+            parent_name=enclosing_class,
+            return_type=(
+                return_type.text.decode("utf-8", errors="replace") if return_type else None
+            ),
+            extra={"scala_kind": scala_kind},
+        ))
+        edges.append(EdgeInfo(
+            kind="CONTAINS",
+            source=self._qualify(enclosing_class, file_path, None),
+            target=self._qualify(name, file_path, enclosing_class),
+            file_path=file_path,
+            line=child.start_point[0] + 1,
+        ))
+        self._extract_from_tree(
+            child, source, "scala", file_path, nodes, edges,
+            enclosing_class=enclosing_class, enclosing_func=name,
+            import_map=import_map, defined_names=defined_names,
+            _depth=_depth + 1,
+        )
+        return True
 
     def _extract_scala_bare_read(
         self,

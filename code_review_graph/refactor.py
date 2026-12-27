@@ -2199,6 +2199,10 @@ def find_dead_code(
         if node.extra.get("verilog_kind"):
             continue
 
+        # The compiler passes an implicit or given value with no name written.
+        if node.extra.get("scala_kind"):
+            continue
+
         # The XSLT processor picks a template with a match from the input
         # document, named or not, so nothing calling it says nothing about
         # whether it runs.

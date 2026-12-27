@@ -541,6 +541,9 @@ def detect_entry_points(
             continue
         if node.extra.get("verilog_kind"):
             continue
+        # The compiler passes an implicit or given value with no name written.
+        if node.extra.get("scala_kind"):
+            continue
 
         # True root: no one calls this function.
         called = (

@@ -356,11 +356,11 @@ _NESTED_SCOPE_UNCHANGED_LANGUAGES = ("python", "cpp", "julia", "ruby", "csharp")
 JAVA_RECORD_IDENTITY_VERSION = "1"
 _JAVA_RECORD_METADATA_KEY = "java_record_identity_version"
 _JAVA_RECORD_WORD_RE = re.compile(rb"\brecord\b")
-# A Scala file records the packages it declares and each use of a type, and
-# both are bound across files by package. A graph built before holds them for
-# no file, so every Scala file reparses once, retried through the nested-scope
-# pending list.
-SCALA_PACKAGE_IDENTITY_VERSION = "1"
+# A Scala file records the packages it declares and each use of a type, both
+# bound across files by package, and a node for each member value. A graph built
+# before holds them for no file, so every Scala file reparses once, retried
+# through the nested-scope pending list.
+SCALA_PACKAGE_IDENTITY_VERSION = "2"
 _SCALA_PACKAGE_METADATA_KEY = "scala_package_identity_version"
 _CPP_IDENTITY_PENDING_KEY = "cpp_identity_pending"
 _DEPENDENTS_PENDING_KEY = "dependents_reparse_pending"
