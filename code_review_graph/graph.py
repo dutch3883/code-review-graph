@@ -881,6 +881,9 @@ _RECEIVER_EVIDENCE_KEYS = frozenset({
 })
 
 
+_SCALA_FILE_SUFFIX = ".scala"
+
+
 def _named_owner(edge_extra: dict) -> Optional[str]:
     """The type a call's receiver names outright, as in ``Outer.Inner.create(1)``."""
     owner = edge_extra.get("receiver_type")
@@ -921,20 +924,17 @@ def _scala_members_read(
     """
     named_owner = _named_owner(edge_extra)
     if named_owner is not None:
-        head, dot, rest = named_owner.partition(".")
-        declaration = declarations.resolve_type(
-            f"{imports.get(head, head)}{dot}{rest}", reader_file, imports,
-        )
+        declaration = declarations.named_type(named_owner, reader_file, imports)
         return [
             qualified for qualified, _ in members
             if qualified.rpartition(".")[0] == declaration
         ]
     receiver_type = edge_extra.get("receiver_type")
     if receiver_type:
-        return [
-            qualified for qualified, _ in members
-            if _same_owner(parent_lookup[qualified], receiver_type)
-        ]
+        return declarations.value_members(
+            declarations.named_type(receiver_type, reader_file, imports),
+            [qualified for qualified, _ in members],
+        )
     if _RECEIVER_EVIDENCE_KEYS.intersection(edge_extra):
         return []
     return [
@@ -3506,7 +3506,8 @@ class GraphStore:
         """
         receiver = edge_extra.get("receiver")
         owner: Optional[str]
-        if edge_extra.get("receiver_resolution") == "typed_receiver_unresolved":
+        on_typed_value = edge_extra.get("receiver_resolution") == "typed_receiver_unresolved"
+        if on_typed_value:
             receiver_type = edge_extra.get("receiver_type")
             owner = (
                 inheritance.resolve_type(receiver_type, context_file, caller_language)
@@ -3537,7 +3538,9 @@ class GraphStore:
             return None
 
         if receiver not in _SUPER_RECEIVERS:
-            own = inheritance.method_of(owner, bare_name)
+            # ``this.m()`` inside an object reaches its members; a typed value never does.
+            declared_by = inheritance.value_method if on_typed_value else inheritance.method_of
+            own = declared_by(owner, bare_name)
             if own is not None:
                 return [own], None
         inherited = inheritance.inherited_method(owner, bare_name)
@@ -4718,7 +4721,7 @@ class GraphStore:
         # into memory (millions of rows on large graphs, issue #721).
         bare_edges = conn.execute(select_sql, (kind,))
         inheritance = InheritanceIndex(conn, import_targets, raw_imports)
-        scala = ScalaDeclarations(conn)
+        scala = inheritance.scala
         # The function making the call: the edge's source for CALLS, and its
         # target for TESTED_BY, whose source is the callee.
         caller_column = (
@@ -4822,7 +4825,10 @@ class GraphStore:
 
             context_file = edge["file_path"]
             caller = edge[caller_column]
-            caller_language = language_lookup.get(caller, "")
+            # A call in the body of a Scala class or file has no function as its caller.
+            caller_language = language_lookup.get(caller, "") or (
+                "scala" if context_file.endswith(_SCALA_FILE_SUFFIX) else ""
+            )
             caller_class = caller.rpartition(".")[0] if parent_lookup.get(caller) else ""
             if not inheritance.is_class(caller_class):
                 caller_class = ""

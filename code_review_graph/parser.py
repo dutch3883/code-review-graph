@@ -45,7 +45,7 @@ from .constants import (
 )
 from .custom_languages import CustomLanguage, load_custom_languages
 from .helm import VALUES_LINE_KEY, template_values_line
-from .inheritance import SCALA_TYPE_REFERENCE
+from .inheritance import SCALA_OBJECT_KEY, SCALA_TYPE_REFERENCE
 from .npm_alias_resolver import NpmAliasResolver
 
 try:
@@ -17898,6 +17898,8 @@ class CodeParser:
             "interface_declaration", "type_alias_declaration",
         ):
             extra["typescript_kind"] = child.type
+        if language == "scala" and child.type == "object_definition":
+            extra[SCALA_OBJECT_KEY] = True
         # A Go struct holds all the methods a value of it can run, in the graph
         # or in a type it embeds. An interface holds none: a call on it runs
         # whatever value it is given. See: #1262

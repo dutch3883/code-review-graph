@@ -8,10 +8,13 @@ receiver is a ``ShoClient``.
 From dutch3883/code-review-graph#3.
 """
 
+import subprocess
 from pathlib import Path
 
 import pytest
 
+from code_review_graph.graph import GraphStore
+from code_review_graph.incremental import get_db_path
 from code_review_graph.parser import CodeParser, EdgeInfo
 from code_review_graph.tools.build import build_or_update_graph
 from code_review_graph.tools.query import query_graph
@@ -448,3 +451,236 @@ def test_a_call_on_a_value_is_a_call_to_a_method_of_its_declared_type_only(tmp_p
     assert _callers(tmp_path, "Things.scala", "Page.claim") == {"Calls.onTyped"}
     assert _callers(tmp_path, "Things.scala", "Page.map") == set()
     assert _callers(tmp_path, "Calls.scala", "Calls.claim") == {"Calls.onSelf"}
+
+
+_KEEPER_TRAIT = """\
+package store
+
+trait Keeper {
+  def hold[A](key: String, more: String*)(effect: => A): A
+  def count(key: String): Int
+  def describe(key: String): String = key
+  def limit: Int = 1
+}
+"""
+
+_KEEPER_COMPANION = """\
+
+object Keeper {
+  def keyOf(key: String): String = key
+  def describe(key: String): String = key
+}
+"""
+
+_KEEPER = "store/Keeper.scala"
+_KEEPER_SPEC = "src/test/scala/store/KeeperSpec.scala"
+
+_KEEPER_CALLS = """\
+class KeeperSpec {
+  def curried(keeper: Keeper) = keeper.hold("a")(1)
+  def typeParameter(keeper: Keeper) = keeper.hold[Int]("a")(1)
+  def plain(keeper: Keeper) = keeper.count("a")
+  def declaredTwice(keeper: Keeper) = keeper.describe("a")
+  def companionOnly(keeper: Keeper) = keeper.keyOf("a")
+  def reading(keeper: Keeper): Int = keeper.limit + 1
+}
+"""
+
+_KEEPER_SUITE = """\
+package store
+
+class KeeperSuite {
+  val keeper: Keeper = null
+  test("holds") { keeper.hold("a")(1) }
+}
+"""
+
+_KEEPER_SPEC_SOURCE = "package store\n\n" + _KEEPER_CALLS
+
+_VALUE_CALLS = [
+    ("KeeperSpec.curried", "Keeper.hold"),
+    ("KeeperSpec.typeParameter", "Keeper.hold"),
+    ("KeeperSpec.plain", "Keeper.count"),
+    ("KeeperSpec.reading", "Keeper.limit"),
+]
+
+
+def _write(root: Path, files: dict[str, str | None]) -> None:
+    for rel, text in files.items():
+        path = root / rel
+        if text is None:
+            path.unlink()
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+
+
+def _commit(root: Path) -> None:
+    for args in (["add", "-A"], ["commit", "-qm", "change", "--allow-empty"]):
+        subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+            cwd=root, check=True, capture_output=True,
+        )
+
+
+def _build_committed(root: Path, files: dict[str, str | None]) -> None:
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True, capture_output=True)
+    _write(root, files)
+    _commit(root)
+    assert build_or_update_graph(full_rebuild=True, repo_root=str(root))["status"] == "ok"
+
+
+def _update(root: Path, files: dict[str, str | None]) -> None:
+    _write(root, files)
+    assert build_or_update_graph(repo_root=str(root), base="HEAD")["status"] == "ok"
+    _commit(root)
+
+
+def _stored_calls(root: Path) -> dict[str, str]:
+    """Caller -> the stored target of its one call, relative to the repository."""
+    prefix = f"{root.resolve().as_posix()}/"
+    with GraphStore(get_db_path(root)) as store:
+        return {
+            edge.source_qualified.rsplit("::", 1)[-1]: edge.target_qualified.removeprefix(prefix)
+            for edge in store.get_all_edges()
+            if edge.kind == "CALLS"
+        }
+
+
+def _tests_for(root: Path, relative: str, symbol: str) -> set[str]:
+    target = f"{(root.resolve() / relative).as_posix()}::{symbol}"
+    result = query_graph("tests_for", target, repo_root=str(root))
+    assert result["status"] == "ok", result
+    return {row["qualified_name"].rsplit("::", 1)[-1] for row in result["results"]}
+
+
+@pytest.mark.parametrize("keeper", [
+    pytest.param(_KEEPER_TRAIT + _KEEPER_COMPANION, id="companion-after"),
+    pytest.param(
+        _KEEPER_TRAIT.replace("package store\n", "package store\n" + _KEEPER_COMPANION),
+        id="companion-first",
+    ),
+    pytest.param(_KEEPER_TRAIT, id="no-companion"),
+])
+def test_a_call_on_a_typed_value_is_stored_as_a_call_to_the_member_of_its_type(
+    tmp_path, keeper,
+):
+    _build_committed(tmp_path, {_KEEPER: keeper, _KEEPER_SPEC: _KEEPER_SPEC_SOURCE})
+
+    stored = _stored_calls(tmp_path)
+    for caller, member in _VALUE_CALLS:
+        assert stored[caller].startswith(f"{_KEEPER}::{member}"), caller
+        assert caller in _callers(tmp_path, _KEEPER, member), caller
+        assert caller in _tests_for(tmp_path, _KEEPER, member), caller
+
+
+def test_a_value_of_a_class_has_no_member_of_the_companion_object(tmp_path):
+    _build_committed(tmp_path, {
+        _KEEPER: _KEEPER_TRAIT + _KEEPER_COMPANION, _KEEPER_SPEC: _KEEPER_SPEC_SOURCE,
+    })
+
+    assert _stored_calls(tmp_path)["KeeperSpec.companionOnly"] == "keyOf"
+
+
+def test_a_name_the_class_and_its_companion_both_declare_binds_to_neither(tmp_path):
+    _build_committed(tmp_path, {
+        _KEEPER: _KEEPER_TRAIT + _KEEPER_COMPANION, _KEEPER_SPEC: _KEEPER_SPEC_SOURCE,
+    })
+
+    assert _stored_calls(tmp_path)["KeeperSpec.declaredTwice"] == "describe"
+
+    _update(tmp_path, {_KEEPER: _KEEPER_TRAIT})
+
+    assert _stored_calls(tmp_path)["KeeperSpec.declaredTwice"] == f"{_KEEPER}::Keeper.describe"
+
+
+def test_a_call_in_the_body_of_a_test_file_is_a_test_of_the_member(tmp_path):
+    suite = "src/test/scala/store/KeeperSuite.scala"
+    _build_committed(tmp_path, {_KEEPER: _KEEPER_TRAIT + _KEEPER_COMPANION, suite: _KEEPER_SUITE})
+
+    result = query_graph(
+        "tests_for", f"{(tmp_path.resolve() / _KEEPER).as_posix()}::Keeper.hold",
+        repo_root=str(tmp_path),
+    )
+    assert [row["file_path"] for row in result["results"]] == [
+        (tmp_path.resolve() / suite).as_posix(),
+    ]
+
+
+def test_a_caller_outside_test_code_is_not_a_test_of_the_member(tmp_path):
+    _build_committed(tmp_path, {
+        _KEEPER: _KEEPER_TRAIT + _KEEPER_COMPANION,
+        "store/Calls.scala": _KEEPER_SPEC_SOURCE,
+    })
+
+    assert _callers(tmp_path, _KEEPER, "Keeper.count") == {"KeeperSpec.plain"}
+    assert _tests_for(tmp_path, _KEEPER, "Keeper.count") == set()
+
+
+def test_an_override_in_a_subclass_does_not_take_the_call_on_the_declared_type(tmp_path):
+    override = "override def hold[A](key: String, more: String*)(effect: => A): A = effect"
+    _build_committed(tmp_path, {
+        _KEEPER: _KEEPER_TRAIT + _KEEPER_COMPANION,
+        "store/DiskKeeper.scala": (
+            f"package store\n\nabstract class DiskKeeper extends Keeper {{\n  {override}\n}}\n"
+        ),
+        "src/test/scala/store/FakeKeeper.scala": (
+            f"package store\n\nabstract class FakeKeeper extends Keeper {{\n  {override}\n}}\n"
+        ),
+        _KEEPER_SPEC: _KEEPER_SPEC_SOURCE,
+    })
+
+    assert _stored_calls(tmp_path)["KeeperSpec.curried"] == f"{_KEEPER}::Keeper.hold"
+    assert _callers(tmp_path, "store/DiskKeeper.scala", "DiskKeeper.hold") == set()
+    assert _callers(
+        tmp_path, "src/test/scala/store/FakeKeeper.scala", "FakeKeeper.hold",
+    ) == set()
+
+
+def test_a_same_named_type_in_a_package_the_file_does_not_see_binds_nothing(tmp_path):
+    _build_committed(tmp_path, {
+        _KEEPER: _KEEPER_TRAIT + _KEEPER_COMPANION,
+        _KEEPER_SPEC: "package elsewhere\n\n" + _KEEPER_CALLS,
+    })
+
+    stored = _stored_calls(tmp_path)
+    assert stored["KeeperSpec.curried"] == "hold"
+    assert stored["KeeperSpec.plain"] == "count"
+    assert "KeeperSpec.reading" not in stored
+
+
+@pytest.mark.parametrize("header", [
+    pytest.param("package elsewhere\n\nimport store.Keeper\n\n", id="named-import"),
+    pytest.param("package elsewhere\n\nimport store._\n\n", id="wildcard-import"),
+    pytest.param("package store\npackage inner\n\n", id="enclosing-package"),
+])
+def test_the_type_of_a_value_is_the_one_its_file_sees(tmp_path, header):
+    _build_committed(tmp_path, {
+        _KEEPER: _KEEPER_TRAIT + _KEEPER_COMPANION,
+        "other/Keeper.scala": _KEEPER_TRAIT.replace("package store", "package other"),
+        _KEEPER_SPEC: header + _KEEPER_CALLS,
+    })
+
+    stored = _stored_calls(tmp_path)
+    for caller, member in _VALUE_CALLS:
+        assert stored[caller].startswith(f"{_KEEPER}::{member}"), caller
+    assert _callers(tmp_path, "other/Keeper.scala", "Keeper.hold") == set()
+
+
+def test_adding_or_removing_the_companion_keeps_the_call_on_the_types_member(tmp_path):
+    _build_committed(tmp_path, {_KEEPER: _KEEPER_TRAIT, _KEEPER_SPEC: _KEEPER_SPEC_SOURCE})
+
+    for keeper in (_KEEPER_TRAIT + _KEEPER_COMPANION, _KEEPER_TRAIT):
+        _update(tmp_path, {_KEEPER: keeper})
+        stored = _stored_calls(tmp_path)
+        for caller, member in _VALUE_CALLS:
+            assert stored[caller].startswith(f"{_KEEPER}::{member}"), caller
+        assert "KeeperSpec.curried" in _tests_for(tmp_path, _KEEPER, "Keeper.hold")
+
+
+def test_a_call_written_before_its_type_appears_binds_when_the_caller_is_updated(tmp_path):
+    _build_committed(tmp_path, {_KEEPER: _KEEPER_TRAIT + _KEEPER_COMPANION})
+
+    _update(tmp_path, {_KEEPER_SPEC: _KEEPER_SPEC_SOURCE})
+
+    assert _stored_calls(tmp_path)["KeeperSpec.curried"] == f"{_KEEPER}::Keeper.hold"

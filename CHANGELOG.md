@@ -4,6 +4,19 @@
 
 ### Fixed
 
+- Scala: a call or a read on a value with a declared type (`keeper.hold("a")(1)` on
+  `keeper: Keeper`) binds to the member of the one `Keeper` the file means: declared in
+  the file, named by an import, brought in by a wildcard import, or in the file's own or
+  an enclosing package. It stayed unbound when `Keeper` had a companion object, when the
+  type was in another file of the same package and when the call was written in the body
+  of a class or a file, so `callers_of Keeper.hold` listed some callers and `tests_for`
+  none. A class or trait and its companion object are one owner, but a value has no
+  member the object alone declares, and a name both declare binds to neither. An
+  override in a subclass does not take the call. A type of that name in a package the
+  file does not see binds nothing; a read used to bind to it by its name alone.
+- `tests_for` a Scala member lists the test code that calls it through a bound call: a
+  method of a spec, or the spec's file when the call is in a test body. The Scala parser
+  writes no test node, so it listed none.
 - Scala: a member `val`, `lazy val`, `implicit val` or named `given` of a class, trait,
   object or enum is a node of its owner, so `callers_of Registry.entries` and
   `importers_of Registry.entries` answer for `val entries` as they do for `def entries`.

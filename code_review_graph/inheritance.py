@@ -27,7 +27,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from functools import cached_property
-from typing import Iterable, Optional
+from typing import Iterable, Mapping, Optional
 
 #: Languages where a class has one superclass and its other parents are
 #: interfaces. A parent the graph cannot name is then taken to be an interface
@@ -39,6 +39,10 @@ _SINGLE_SUPERCLASS = frozenset({
 #: ``reference_form`` of a REFERENCES edge the parser wrote for a use of a
 #: Scala type, to be bound by ``ScalaDeclarations.resolve_type``.
 SCALA_TYPE_REFERENCE = "scala_type"
+
+#: Set on the Class node of a Scala ``object``. A class and its companion
+#: object share one name, and only this tells their two nodes apart.
+SCALA_OBJECT_KEY = "scala_object"
 
 def is_scala_type_reference(extra: Optional[dict]) -> bool:
     """Is this a use of a Scala type, which a class and its companion object share?
@@ -264,6 +268,60 @@ class ScalaDeclarations:
                 return _only(in_package)
         return None
 
+    def named_type(
+        self, written: str, context_file: str, imports: Mapping[str, str],
+    ) -> Optional[str]:
+        """``resolve_type`` of a name the source wrote short: a named import gives its full name."""
+        head, dot, rest = _strip_type(written).partition(".")
+        return self.resolve_type(f"{imports.get(head, head)}{dot}{rest}", context_file, imports)
+
+    def value_members(self, declaration: Optional[str], members: Iterable[str]) -> list[str]:
+        """Those of *members* (qualified names) a value whose type is *declaration* has.
+
+        A class and its companion object are one owner name, but a value of the
+        class has none of the members the object declares.
+        """
+        return [
+            member for member in members
+            if member.rpartition(".")[0] == declaration
+            and member not in self._companion_object_members
+        ]
+
+    @cached_property
+    def _companion_object_members(self) -> frozenset[str]:
+        # (file, dotted owner) -> line spans of its (classes, objects)
+        spans: dict[tuple[str, str], tuple[list[range], list[range]]] = {}
+        for row in self._conn.execute(
+            "SELECT file_path, name, parent_name, line_start, line_end, extra FROM nodes "
+            "WHERE language = 'scala' AND kind = 'Class'"
+        ):
+            owner = _scala_member("", row["parent_name"] or "", row["name"])
+            is_object = _load_extra(row["extra"]).get(SCALA_OBJECT_KEY) is True
+            spans.setdefault((row["file_path"], owner), ([], []))[is_object].append(
+                range(row["line_start"] or 0, (row["line_end"] or 0) + 1),
+            )
+        companions = {
+            owner: (classes, objects)
+            for owner, (classes, objects) in spans.items() if classes and objects
+        }
+        if not companions:
+            return frozenset()
+        members: set[str] = set()
+        for row in self._conn.execute(
+            "SELECT qualified_name, file_path, parent_name, line_start FROM nodes "
+            "WHERE language = 'scala' AND kind IN ('Function', 'Test') "
+            "AND parent_name IS NOT NULL"
+        ):
+            classes, objects = companions.get(
+                (row["file_path"], row["parent_name"]), ((), ()),
+            )
+            line = row["line_start"]
+            if any(line in span for span in objects) and not any(
+                line in span for span in classes
+            ):
+                members.add(row["qualified_name"])
+        return frozenset(members)
+
     def _declaration(self, dotted: str, context_file: str) -> Optional[str]:
         """The class *dotted* names, absolutely or from inside the file's package.
 
@@ -302,6 +360,7 @@ class InheritanceIndex:
     ) -> None:
         self._imports = import_targets
         self._raw_imports = raw_imports
+        self.scala = ScalaDeclarations(conn)
         # qualified name -> (short name, file, language, is_interface)
         self._classes: dict[str, tuple[str, str, str, bool]] = {}
         self._by_name: dict[str, list[str]] = {}
@@ -351,14 +410,16 @@ class InheritanceIndex:
         # (class, method name) -> the method node. A method's qualified name is
         # ``<file>::<parent_name>.<name>``, so its class is everything before
         # the last dot.
-        self._methods: dict[tuple[str, str], str] = {}
+        self._methods: dict[tuple[str, str], list[str]] = {}
         for row in conn.execute(
             "SELECT qualified_name, name FROM nodes "
             "WHERE kind IN ('Function', 'Test') AND parent_name IS NOT NULL"
         ):
             owner = row["qualified_name"].rpartition(".")[0]
             if owner in self._classes:
-                self._methods.setdefault((owner, row["name"]), row["qualified_name"])
+                self._methods.setdefault((owner, row["name"]), []).append(
+                    row["qualified_name"],
+                )
 
         self._raw_parents: dict[str, list[tuple[str, dict]]] = {}
         for row in conn.execute(
@@ -387,7 +448,14 @@ class InheritanceIndex:
 
     def method_of(self, class_name: str, method: str) -> Optional[str]:
         """The method *class_name* declares itself, if any."""
-        return self._methods.get((class_name, method))
+        return next(iter(self._methods.get((class_name, method), ())), None)
+
+    def value_method(self, class_name: str, method: str) -> Optional[str]:
+        """The method a value whose type is *class_name* has from that type itself, if any."""
+        declared = self._methods.get((class_name, method), [])
+        if class_name in self._classes and self._classes[class_name][2] == "scala":
+            declared = self.scala.value_members(class_name, declared)
+        return next(iter(declared), None)
 
     def resolve_type(
         self, raw: str, context_file: str, language: str,
@@ -398,6 +466,10 @@ class InheritanceIndex:
         name comes from outside the graph.
         """
         text = _strip_type(raw)
+        if language == "scala":
+            return self.scala.named_type(
+                text, context_file, self._raw_imports.get(context_file, {}),
+            )
         if language == "php":
             absolute = text.startswith("\\")
             namespace, _, name = text.strip("\\").rpartition("\\")
@@ -529,7 +601,7 @@ class InheritanceIndex:
             if parent in seen:
                 return None
             seen.add(parent)
-            found = self._methods.get((parent, method))
+            found = self.method_of(parent, method)
             if found:
                 return found
             current = parent
@@ -552,7 +624,7 @@ class InheritanceIndex:
                     if parent in seen:
                         continue
                     seen.add(parent)
-                    declared = self._methods.get((parent, method))
+                    declared = self.method_of(parent, method)
                     if declared:
                         found.add(declared)
                     next_frontier.append(parent)

@@ -1630,6 +1630,17 @@ def query_graph(
                 result["inferred_by"] = "ambiguous_call"
                 add_result(result)
                 seen.add(test_qn)
+            # The Scala parser writes no Test node: a spec calls the symbol
+            # from a method or from the body of its file.
+            if node and node.language == "scala":
+                for e in store.iter_edges_by_target(qn):
+                    caller = store.get_node(e.source_qualified) if e.kind == "CALLS" else None
+                    if caller is None or not caller.is_test or caller.qualified_name in seen:
+                        continue
+                    result = node_to_dict(caller)
+                    result["indirect"] = False
+                    add_result(result, e)
+                    seen.add(caller.qualified_name)
             # Also search by naming convention
             name = node.name if node else target
             cpp_overload_set = bool(
