@@ -258,7 +258,8 @@ def test_a_val_added_or_removed_later_changes_the_answer_on_update(tmp_path):
     assert _member_reads(tmp_path) == _ALL_READS
 
 
-def test_a_graph_built_before_vals_were_nodes_is_reread_by_the_next_update(tmp_path):
+@pytest.mark.parametrize("written_by", ["1", "2"])
+def test_a_graph_built_before_vals_were_nodes_is_reread_by_the_next_update(tmp_path, written_by):
     _build_committed(tmp_path, {
         "core/Registry.scala": _REGISTRY, "main/Main.scala": _READS_ON_THE_OBJECT,
     })
@@ -268,7 +269,8 @@ def test_a_graph_built_before_vals_were_nodes_is_reread_by_the_next_update(tmp_p
         )
         store._conn.execute("DELETE FROM nodes WHERE name = 'entries'")
         store._conn.execute(
-            "UPDATE metadata SET value = '1' WHERE key = 'scala_package_identity_version'",
+            "UPDATE metadata SET value = ? WHERE key = 'scala_package_identity_version'",
+            (written_by,),
         )
         store._conn.commit()
     assert "Registry.entries" not in _functions(tmp_path)

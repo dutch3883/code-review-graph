@@ -286,17 +286,15 @@ def test_a_def_removed_then_put_back_changes_the_answer_on_update(tmp_path):
     _update(tmp_path, {"core/Registry.scala": _WITHOUT_THE_DEF})
     assert _member_reads(tmp_path) == []
 
-    _update(tmp_path, {
-        "core/Registry.scala": _REGISTRY, "main/Main.scala": _READS_ON_THE_OBJECT + "\n",
-    })
+    _update(tmp_path, {"core/Registry.scala": _REGISTRY})
     assert _member_reads(tmp_path) == _ALL_READS
 
 
-def test_known_limit_a_def_added_later_waits_for_the_reader_to_be_reparsed(tmp_path):
+def test_a_def_added_later_is_read_by_a_file_the_update_did_not_touch(tmp_path):
     _build_committed(tmp_path, {
         "core/Registry.scala": _WITHOUT_THE_DEF, "main/Main.scala": _READS_ON_THE_OBJECT,
     })
 
     _update(tmp_path, {"core/Registry.scala": _REGISTRY})
 
-    assert _member_reads(tmp_path) == []
+    assert _member_reads(tmp_path) == _ALL_READS

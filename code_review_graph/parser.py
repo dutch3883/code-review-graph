@@ -45,7 +45,7 @@ from .constants import (
 )
 from .custom_languages import CustomLanguage, load_custom_languages
 from .helm import VALUES_LINE_KEY, template_values_line
-from .inheritance import SCALA_OBJECT_KEY, SCALA_TYPE_REFERENCE
+from .inheritance import SCALA_MEMBER_VALUE_KEY, SCALA_OBJECT_KEY, SCALA_TYPE_REFERENCE
 from .npm_alias_resolver import NpmAliasResolver
 
 try:
@@ -9490,8 +9490,12 @@ class CodeParser:
                                 and base_type != "var"
                                 and base_type not in type_parameters()
                             ):
+                                written_type = (
+                                    self._base_type_path(type_name)
+                                    if language == "scala" else base_type
+                                )
                                 targets[key] = (
-                                    None, base_type, "typed_receiver_unresolved",
+                                    None, written_type, "typed_receiver_unresolved",
                                 )
                         if is_read and key in targets:
                             # ``_extract_calls`` emits only these reads.
@@ -9656,7 +9660,10 @@ class CodeParser:
         if type_node is not None and type_node.type in (
             "type_identifier", "stable_type_identifier",
         ):
-            self._store_typed_binding(result, name_node, type_node)
+            # The written path is kept: ``store.Keeper`` is not any ``Keeper``.
+            written = self._base_type_path(type_node.text.decode("utf-8", errors="replace"))
+            if written:
+                result[name_node.text.decode("utf-8", errors="replace")] = written
 
     def _typed_bindings_from_node(
         self,
@@ -9976,6 +9983,9 @@ class CodeParser:
             class_name = type_name.rsplit(".", 1)[-1]
             return f"{self._qualify(class_name, package_file, None)}.{method}"
 
+        if language == "scala" and "." in type_name:
+            # Only the graph knows which declaration a path means in this file's scope.
+            return None
         base_type = self._base_type_name(type_name)
         if not base_type:
             return None
@@ -20640,7 +20650,7 @@ class CodeParser:
             return_type=(
                 return_type.text.decode("utf-8", errors="replace") if return_type else None
             ),
-            extra={"scala_kind": scala_kind},
+            extra={SCALA_MEMBER_VALUE_KEY: scala_kind},
         ))
         edges.append(EdgeInfo(
             kind="CONTAINS",

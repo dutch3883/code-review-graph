@@ -559,12 +559,12 @@ def test_an_update_of_the_declaring_file_alone_drops_the_edge(tmp_path, changed_
     assert _parenless_edges(tmp_path) == []
 
 
-def test_known_limit_a_def_added_later_waits_for_the_caller_to_be_reparsed(tmp_path):
+def test_a_def_added_later_is_read_by_a_caller_the_update_did_not_touch(tmp_path):
     _build_then_change(
         tmp_path, {"Api.scala": "trait Api", "Service.scala": _SERVICE}, "Api.scala", _API,
     )
 
-    assert _parenless_edges(tmp_path) == []
+    assert _parenless_edges(tmp_path) == [("Service.connect", "Api.scala::Api.ensureConfigured")]
 
 
 def _sample_calls(edges) -> list[tuple[str, str, int, dict]]:

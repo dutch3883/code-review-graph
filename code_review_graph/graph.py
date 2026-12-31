@@ -1930,9 +1930,16 @@ class GraphStore:
             return known[base]
 
         updates: list[tuple[str, str, str, float, str, str | None, int]] = []
+        scala: list[ScalaDeclarations] = []
 
         def settle(row: sqlite3.Row, column: str, extra: dict, base: str) -> None:
             candidates = current(base)
+            if extra.get("receiver_resolution") == "typed_receiver_unresolved":
+                # A Scala value has its class's member, whatever the companion declares.
+                scala[:] = scala or [ScalaDeclarations(conn)]
+                candidates = scala[0].value_members(
+                    base.rpartition(".")[0], candidates,
+                ) or candidates
             endpoint = row[column]
             if len(candidates) > 1:
                 new_endpoint = _plain_collision_name(base)

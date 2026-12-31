@@ -582,12 +582,33 @@ def test_a_value_of_a_class_has_no_member_of_the_companion_object(tmp_path):
     assert _stored_calls(tmp_path)["KeeperSpec.companionOnly"] == "keyOf"
 
 
-def test_a_name_the_class_and_its_companion_both_declare_binds_to_neither(tmp_path):
-    _build_committed(tmp_path, {
-        _KEEPER: _KEEPER_TRAIT + _KEEPER_COMPANION, _KEEPER_SPEC: _KEEPER_SPEC_SOURCE,
-    })
+def _line_of_the_traits(source: str, declaration: str) -> int:
+    lines = source.splitlines()
+    return lines.index(declaration, lines.index("trait Keeper {")) + 1
 
-    assert _stored_calls(tmp_path)["KeeperSpec.declaredTwice"] == "describe"
+
+@pytest.mark.parametrize("keeper", [
+    pytest.param(_KEEPER_TRAIT + _KEEPER_COMPANION, id="companion-last"),
+    pytest.param(
+        _KEEPER_TRAIT.replace("package store\n", "package store\n" + _KEEPER_COMPANION),
+        id="companion-first",
+    ),
+])
+def test_a_name_the_class_and_its_companion_both_declare_is_the_classes_on_a_value(
+    tmp_path, keeper,
+):
+    _build_committed(tmp_path, {_KEEPER: keeper, _KEEPER_SPEC: _KEEPER_SPEC_SOURCE})
+
+    with GraphStore(get_db_path(tmp_path)) as store:
+        (call,) = [
+            edge for edge in store.get_all_edges()
+            if edge.kind == "CALLS" and edge.source_qualified.endswith("KeeperSpec.declaredTwice")
+        ]
+        called = store.get_node(call.target_qualified)
+    assert called is not None, call.target_qualified
+    assert called.line_start == _line_of_the_traits(
+        keeper, "  def describe(key: String): String = key",
+    )
 
     _update(tmp_path, {_KEEPER: _KEEPER_TRAIT})
 
@@ -684,3 +705,195 @@ def test_a_call_written_before_its_type_appears_binds_when_the_caller_is_updated
     _update(tmp_path, {_KEEPER_SPEC: _KEEPER_SPEC_SOURCE})
 
     assert _stored_calls(tmp_path)["KeeperSpec.curried"] == f"{_KEEPER}::Keeper.hold"
+
+
+_TYPES = """\
+package store
+
+object Types {
+  trait Inner {
+    def go(key: String): String = key
+    def cap: Int = 1
+  }
+}
+"""
+
+
+@pytest.mark.parametrize("header, declared, owner_file, owner, call, read", [
+    pytest.param(
+        "package elsewhere\n\nimport store.Types\n\n", "Types.Inner",
+        "store/Types.scala", "Types.Inner", "go", "cap", id="through-an-imported-object",
+    ),
+    pytest.param(
+        "package elsewhere\n\n", "store.Types.Inner",
+        "store/Types.scala", "Types.Inner", "go", "cap", id="full-path-of-a-nested-type",
+    ),
+    pytest.param(
+        "package elsewhere\n\n", "store.Keeper", _KEEPER, "Keeper", "count", "limit",
+        id="through-its-package",
+    ),
+])
+def test_a_value_declared_with_a_qualified_type_has_the_members_of_that_type(
+    tmp_path, header, declared, owner_file, owner, call, read,
+):
+    _build_committed(tmp_path, {
+        _KEEPER: _KEEPER_TRAIT + _KEEPER_COMPANION,
+        "store/Types.scala": _TYPES,
+        "elsewhere/Svc.scala": (
+            f"{header}class Svc(keeper: {declared}) {{\n"
+            f"  def calling = keeper.{call}(\"a\")\n"
+            f"  def reading = keeper.{read}\n}}\n"
+        ),
+    })
+
+    assert _stored_calls(tmp_path)["Svc.calling"] == f"{owner_file}::{owner}.{call}"
+    assert _callers(tmp_path, owner_file, f"{owner}.{call}") == {"Svc.calling"}
+    assert _callers(tmp_path, owner_file, f"{owner}.{read}") == {"Svc.reading"}
+
+
+def test_a_qualified_type_the_file_cannot_reach_binds_nothing(tmp_path):
+    _build_committed(tmp_path, {
+        _KEEPER: _KEEPER_TRAIT,
+        "elsewhere/Svc.scala": (
+            "package elsewhere\n\nclass Svc(keeper: other.Keeper) {\n"
+            "  def calling = keeper.count(\"a\")\n  def reading = keeper.limit\n}\n"
+        ),
+    })
+
+    assert _stored_calls(tmp_path) == {"Svc.calling": "count"}
+
+
+_SVC_BODY = """\
+class Svc(keeper: {declared}) {{
+  def calling = keeper.{call}("a")
+  def reading = keeper.{read}
+}}
+"""
+
+
+def test_a_path_through_an_object_of_the_callers_own_file_names_the_nested_type(tmp_path):
+    _build_committed(tmp_path, {
+        "store/Types.scala": _TYPES + "\n" + _SVC_BODY.format(
+            declared="Types.Inner", call="go", read="cap",
+        ),
+    })
+
+    assert _callers(tmp_path, "store/Types.scala", "Types.Inner.go") == {"Svc.calling"}
+    assert _callers(tmp_path, "store/Types.scala", "Types.Inner.cap") == {"Svc.reading"}
+
+
+def test_a_qualified_type_is_not_a_same_named_type_of_the_callers_own_file(tmp_path):
+    own = "elsewhere/Svc.scala"
+    _build_committed(tmp_path, {
+        _KEEPER: _KEEPER_TRAIT,
+        own: (
+            "package elsewhere\n\ntrait Keeper {\n  def count(key: String): Int = 1\n"
+            "  def limit: Int = 1\n}\n\n"
+            + _SVC_BODY.format(declared="store.Keeper", call="count", read="limit")
+        ),
+    })
+
+    for member, caller in (("Keeper.count", "Svc.calling"), ("Keeper.limit", "Svc.reading")):
+        assert _callers(tmp_path, _KEEPER, member) == {caller}
+        assert _callers(tmp_path, own, member) == set()
+
+
+@pytest.mark.parametrize("companion_first", [False, True])
+def test_a_read_of_a_name_the_class_and_its_companion_both_declare_is_the_classes(
+    tmp_path, companion_first,
+):
+    declared = [
+        "trait Keeper {\n  def label: String = \"\"\n}\n",
+        "object Keeper {\n  def label: String = \"\"\n}\n",
+    ]
+    keeper = "package store\n\n" + "\n".join(reversed(declared) if companion_first else declared)
+    _build_committed(tmp_path, {
+        _KEEPER: keeper,
+        "store/Svc.scala": "package store\n\nclass Svc(keeper: Keeper) {\n"
+                           "  def reading = keeper.label\n}\n",
+    })
+
+    with GraphStore(get_db_path(tmp_path)) as store:
+        (read,) = [edge for edge in store.get_all_edges() if edge.kind == "CALLS"]
+        member = store.get_node(read.target_qualified)
+    assert member is not None, read.target_qualified
+    assert member.line_start == _line_of_the_traits(keeper, "  def label: String = \"\"")
+
+
+def test_a_spec_calling_a_member_of_a_named_object_is_a_test_of_that_member(tmp_path):
+    _build_committed(tmp_path, {
+        _KEEPER: _KEEPER_TRAIT + _KEEPER_COMPANION,
+        _KEEPER_SPEC: (
+            "package store\n\nclass KeeperSpec {\n  def named = Keeper.keyOf(\"a\")\n}\n"
+        ),
+        "store/Main.scala": (
+            "package store\n\nobject Main {\n  def run = Keeper.keyOf(\"a\")\n}\n"
+        ),
+    })
+
+    assert _callers(tmp_path, _KEEPER, "Keeper.keyOf") == {"KeeperSpec.named", "Main.run"}
+    assert _tests_for(tmp_path, _KEEPER, "Keeper.keyOf") == {"KeeperSpec.named"}
+
+
+_KEEPER_READER = """\
+package store
+
+class Reader(keeper: Keeper) {
+  def reading: Int = keeper.limit
+  def calling: Int = keeper.count("a")
+}
+"""
+
+_KEEPER_READER_SPEC = """\
+package store
+
+class ReaderSpec {
+  def reading(keeper: Keeper): Int = keeper.limit
+}
+"""
+
+_KEEPER_RENAMED = _KEEPER_TRAIT.replace("def limit", "def cap")
+_READER = "store/Reader.scala"
+_READER_SPEC = "src/test/scala/store/ReaderSpec.scala"
+
+
+def _answers(root: Path) -> dict[tuple[str, str], tuple[str, frozenset[str]]]:
+    answers = {}
+    for pattern in ("callers_of", "tests_for"):
+        for member in ("Keeper.limit", "Keeper.count"):
+            result = query_graph(
+                pattern, f"{(root.resolve() / _KEEPER).as_posix()}::{member}",
+                repo_root=str(root),
+            )
+            answers[pattern, member] = (result["status"], frozenset(
+                row["qualified_name"].rsplit("::", 1)[-1] for row in result.get("results", [])
+            ))
+    return answers
+
+
+@pytest.mark.parametrize("first, steps", [
+    pytest.param(_KEEPER_TRAIT, [_KEEPER_RENAMED, _KEEPER_TRAIT], id="renamed-away-and-back"),
+    pytest.param(_KEEPER_TRAIT, [None, _KEEPER_TRAIT], id="file-deleted-and-restored"),
+    pytest.param(_KEEPER_RENAMED, [_KEEPER_TRAIT], id="member-added-later"),
+])
+def test_a_change_to_the_declaring_file_alone_answers_like_a_full_build(
+    tmp_path, first, steps,
+):
+    readers = {_READER: _KEEPER_READER, _READER_SPEC: _KEEPER_READER_SPEC}
+    updated = tmp_path / "updated"
+    updated.mkdir()
+    _build_committed(updated, {_KEEPER: first, **readers})
+
+    for number, keeper in enumerate(steps):
+        _update(updated, {_KEEPER: keeper})
+
+        rebuilt = tmp_path / f"rebuilt{number}"
+        rebuilt.mkdir()
+        _build_committed(rebuilt, {**({_KEEPER: keeper} if keeper else {}), **readers})
+        assert _answers(updated) == _answers(rebuilt), number
+    assert _answers(updated)["callers_of", "Keeper.limit"] == (
+        "ok", frozenset({"Reader.reading", "ReaderSpec.reading"}),
+    )
+    assert _answers(updated)["tests_for", "Keeper.limit"] == (
+        "ok", frozenset({"ReaderSpec.reading"}),
+    )

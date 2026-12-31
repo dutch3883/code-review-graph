@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 from collections import defaultdict, deque
+from collections.abc import Iterator
 from itertools import chain
 from pathlib import Path
 from typing import Any
@@ -1336,7 +1337,8 @@ def query_graph(
 
         qn = node.qualified_name if node else target
 
-        if pattern == "callers_of":
+        def calls_of_target() -> Iterator[tuple[GraphEdge, GraphNode, bool]]:
+            """Each call of the target with its caller, and whether the edge names the target."""
             # Sources reached through the qualified target. A source found
             # here is proven, so the bare-name fallback below must not also
             # claim it; repeated calls from one source stay separate rows.
@@ -1346,53 +1348,54 @@ def query_graph(
                     caller = lookup_node(e.source_qualified)
                     if caller:
                         seen_sources.add(e.source_qualified)
-                        add_call_site(
-                            e.source_qualified, node_to_dict(caller), e,
-                            certain=True,
-                        )
+                        yield e, caller, True
             # Fallback: CALLS edges store unqualified target names
             # (e.g. "generateTestCode") while qn is fully qualified
             # (e.g. "file.ts::generateTestCode"). Search by plain name too.
-            if node:
-                cpp_overload_count = (
-                    store.count_nodes_by_name(
-                        node.name,
-                        language="cpp",
-                        kinds=("Function", "Test"),
-                    )
-                    if node.language == "cpp"
-                    else 0
-                )
-                for e in store.iter_edges_by_target_name(
+            if not node:
+                return
+            cpp_overload_count = (
+                store.count_nodes_by_name(
                     node.name,
-                    language=node.language or None,
+                    language="cpp",
+                    kinds=("Function", "Test"),
+                )
+                if node.language == "cpp"
+                else 0
+            )
+            for e in store.iter_edges_by_target_name(
+                node.name,
+                language=node.language or None,
+            ):
+                # A C++ overload set deliberately keeps the target bare.
+                # Its candidates support disambiguation, but do not prove
+                # that any one exact overload was called.
+                if (
+                    "ambiguous_targets" in e.extra
+                    or "unresolved_targets" in e.extra
+                    or (node.language == "cpp" and e.extra.get("receiver"))
                 ):
-                    # A C++ overload set deliberately keeps the target bare.
-                    # Its candidates support disambiguation, but do not prove
-                    # that any one exact overload was called.
-                    if (
-                        "ambiguous_targets" in e.extra
-                        or "unresolved_targets" in e.extra
-                        or (node.language == "cpp" and e.extra.get("receiver"))
-                    ):
-                        continue
-                    if cpp_overload_count > 1:
-                        continue
-                    # A bare target plus a matching name is not evidence that
-                    # this node was called: `some_dict.get(...)` writes the
-                    # target `get`. Where the parser recorded what the
-                    # receiver is, hold the fallback to the same rule the
-                    # endpoint resolver applies. See: #997
-                    if not store.receiver_evidence_admits(e.extra, node):
-                        continue
-                    if e.source_qualified in seen_sources:
-                        continue
-                    caller = lookup_node(e.source_qualified)
-                    if caller:
-                        add_call_site(
-                            e.source_qualified, node_to_dict(caller), e,
-                            certain=False,
-                        )
+                    continue
+                if cpp_overload_count > 1:
+                    continue
+                # A bare target plus a matching name is not evidence that
+                # this node was called: `some_dict.get(...)` writes the
+                # target `get`. Where the parser recorded what the
+                # receiver is, hold the fallback to the same rule the
+                # endpoint resolver applies. See: #997
+                if not store.receiver_evidence_admits(e.extra, node):
+                    continue
+                if e.source_qualified in seen_sources:
+                    continue
+                caller = lookup_node(e.source_qualified)
+                if caller:
+                    yield e, caller, False
+
+        if pattern == "callers_of":
+            for e, caller, certain in calls_of_target():
+                add_call_site(
+                    e.source_qualified, node_to_dict(caller), e, certain=certain,
+                )
 
         elif pattern == "references_to":
             seen_reference_sources: set[str] = set()
@@ -1633,9 +1636,8 @@ def query_graph(
             # The Scala parser writes no Test node: a spec calls the symbol
             # from a method or from the body of its file.
             if node and node.language == "scala":
-                for e in store.iter_edges_by_target(qn):
-                    caller = store.get_node(e.source_qualified) if e.kind == "CALLS" else None
-                    if caller is None or not caller.is_test or caller.qualified_name in seen:
+                for e, caller, _ in calls_of_target():
+                    if not caller.is_test or caller.qualified_name in seen:
                         continue
                     result = node_to_dict(caller)
                     result["indirect"] = False

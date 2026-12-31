@@ -44,6 +44,9 @@ SCALA_TYPE_REFERENCE = "scala_type"
 #: object share one name, and only this tells their two nodes apart.
 SCALA_OBJECT_KEY = "scala_object"
 
+#: Set on the Function node of a Scala member value: ``val``, ``lazy_val`` or ``given``.
+SCALA_MEMBER_VALUE_KEY = "scala_kind"
+
 def is_scala_type_reference(extra: Optional[dict]) -> bool:
     """Is this a use of a Scala type, which a class and its companion object share?
 
@@ -232,6 +235,42 @@ class ScalaDeclarations:
             },
             {f"{package}.*" for package in packages},
         )
+
+    def files_in_scope_of(self, packages: Iterable[str]) -> set[str]:
+        """Scala files that can name a declaration of one of *packages*.
+
+        A file of the package, a file a chained clause puts inside it, and a file
+        whose import starts with the package or, read from an outer package, with
+        the end of its name. Wider than Scala's rule, never narrower.
+        """
+        wanted = set(packages)
+        scala_files = {
+            row["file_path"] for row in self._conn.execute(
+                "SELECT DISTINCT file_path FROM nodes WHERE language = 'scala'",
+            )
+        }
+        in_scope = {
+            file_path for file_path in scala_files
+            if not wanted.isdisjoint((
+                *self._packages.get(file_path, _SCALA_EMPTY_PACKAGE),
+                *self._enclosing.get(file_path, ()),
+            ))
+        }
+        import_prefixes = tuple({
+            f"{'.'.join(parts[start:])}."
+            for parts in (package.split(".") for package in wanted if package)
+            for start in range(len(parts))
+        })
+        if import_prefixes:
+            in_scope.update(
+                row["file_path"] for row in self._conn.execute(
+                    "SELECT DISTINCT file_path, target_qualified FROM edges "
+                    "WHERE kind = 'IMPORTS_FROM'",
+                )
+                if row["file_path"] in scala_files
+                and row["target_qualified"].startswith(import_prefixes)
+            )
+        return in_scope
 
     def resolve_type(
         self, written: str, context_file: str, imports: Iterable[str],

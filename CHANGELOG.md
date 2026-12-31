@@ -11,12 +11,23 @@
   type was in another file of the same package and when the call was written in the body
   of a class or a file, so `callers_of Keeper.hold` listed some callers and `tests_for`
   none. A class or trait and its companion object are one owner, but a value has no
-  member the object alone declares, and a name both declare binds to neither. An
-  override in a subclass does not take the call. A type of that name in a package the
-  file does not see binds nothing; a read used to bind to it by its name alone.
-- `tests_for` a Scala member lists the test code that calls it through a bound call: a
+  member the object alone declares, and a name both declare is the class's on a value,
+  whichever of the two is declared first. An override in a subclass does not take the
+  call. A type written with a path (`keeper: store.Keeper`, `keeper: Types.Inner`) is
+  the declaration that path means from the file. For a type of that name in a package
+  the file does not see, a call is stored unbound and a read leaves no edge; a read used
+  to bind to it by its name alone. Known limit: `callers_of` still matches a call stored
+  unbound, on a typed value or on a named object (`Registry.keyOf("k")`), by the simple
+  name of its owner.
+- `tests_for` a Scala member lists the test code among the callers `callers_of` lists: a
   method of a spec, or the spec's file when the call is in a test body. The Scala parser
   writes no test node, so it listed none.
+- Scala: when an `update` changes what a Scala file declares (a member, its parameters,
+  a type, the package), or adds or removes the file, the Scala files of its package and
+  those importing from it are read again. A read of a member that does not exist leaves
+  no edge, so a member renamed away and back, a file deleted and restored, or a member
+  added later left `callers_of` and `tests_for` short of a full build until each reading
+  file was edited.
 - Scala: a member `val`, `lazy val`, `implicit val` or named `given` of a class, trait,
   object or enum is a node of its owner, so `callers_of Registry.entries` and
   `importers_of Registry.entries` answer for `val entries` as they do for `def entries`.
@@ -27,8 +38,8 @@
   value, a class or case-class parameter, an abstract `val x: T`, a `var`, an unnamed
   `given` and a pattern (`val (a, b) =`, `val a, b =`, `val Some(x) =`) are no nodes.
   Dead code and flow entry points leave these nodes out: an implicit or given value is
-  used with no name written. A graph built before reads its Scala files again on the
-  next `update`.
+  used with no name written, so an unused plain `val` is not reported dead either. A
+  graph built before reads its Scala files again on the next `update`.
 - `tests_for` says in its summary how many of the tests are direct and how many
   indirect when any is indirect: "0 direct, 1 indirect (tests of something it calls)".
 - Scala: a member read without parentheses is a use of the member, so `callers_of` a
@@ -42,8 +53,11 @@
   package the file does not see, a same-named member of another object, a member that
   takes parameters, and `import pkg.Registry` followed by a bare `entries` leave no
   edge, and a parameter, local, lambda parameter or pattern variable of that name hides
-  the member. Not bound: a bare read of a member the owner only inherits, and a read
-  whose member is added later, until the reading file is parsed again.
+  the member. Not bound: a read of a member the owner, or the type of the value, only
+  inherits (`kid.inherited`, while `kid.inherited("x")` binds); `this.entries`; a read
+  from a class nested in the owner; a name a renaming import gives
+  (`import pkg.{Registry => R}`); and any read of a member that a `def` nested in a
+  method of the same owner shares its name with.
 - Scala: a call on a receiver that has no name (`rows.filter(p).map(f)`,
   `message.text.map(f)`, `make().update(1)`, a call on a block or a
   parenthesised result) is no longer bound by its bare method name. With imports now

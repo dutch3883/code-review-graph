@@ -54,7 +54,8 @@ from .constants import (
 from .csharp_resolver import restore_csharp_references
 from .errors import ChangeDiscoveryError, GraphRootMismatchError, GraphStoreError
 from .git_runner import run_git
-from .graph import GraphStore
+from .graph import _SCALA_FILE_SUFFIX, GraphStore
+from .inheritance import ScalaDeclarations
 from .locking import WriteLock, write_lock_path
 
 if TYPE_CHECKING:
@@ -360,7 +361,7 @@ _JAVA_RECORD_WORD_RE = re.compile(rb"\brecord\b")
 # bound across files by package, and a node for each member value. A graph built
 # before holds them for no file, so every Scala file reparses once, retried
 # through the nested-scope pending list.
-SCALA_PACKAGE_IDENTITY_VERSION = "2"
+SCALA_PACKAGE_IDENTITY_VERSION = "3"
 _SCALA_PACKAGE_METADATA_KEY = "scala_package_identity_version"
 _CPP_IDENTITY_PENDING_KEY = "cpp_identity_pending"
 _DEPENDENTS_PENDING_KEY = "dependents_reparse_pending"
@@ -405,6 +406,53 @@ def _indexed_scala_files(store: GraphStore, repo_root: Path) -> set[str]:
             "SELECT DISTINCT file_path FROM nodes WHERE language = 'scala'",
         )
         if Path(row[0]).is_relative_to(repo_root)
+    }
+
+
+def _scala_declared(nodes: Iterable[Any]) -> set[tuple[str, str, str, str]]:
+    """What another Scala file can name of this one: its packages and each declaration."""
+    return {
+        (
+            node.kind, node.parent_name or "", node.params or "",
+            ",".join(node.extra.get("scala_packages") or ()) if node.kind == "File" else node.name,
+        )
+        for node in nodes
+    }
+
+
+def _scala_readers_of_changed_declarations(
+    store: GraphStore,
+    parser: CodeParser,
+    repo_root: Path,
+    changed_files: Iterable[str],
+    ignore_patterns: list[str],
+) -> set[str]:
+    """Scala files to read again because a changed file no longer declares the same things.
+
+    A read of a member that does not exist leaves no edge, so no edge leads from
+    the member, once declared, back to the file that reads it.
+    """
+    packages: set[str] = set()
+    for rel_path in changed_files:
+        path = repo_root / rel_path
+        # By suffix: ``detect_language`` reads a file that has none.
+        if path.suffix != _SCALA_FILE_SUFFIX or _should_ignore(rel_path, ignore_patterns):
+            continue
+        before = store.get_nodes_by_file(normalize_file_path(path))
+        after = parser.parse_file(path)[0] if path.is_file() else []
+        if _scala_declared(before) != _scala_declared(after):
+            either: list[Any] = [*before, *after]
+            packages.update(
+                package
+                for node in either if node.kind == "File"
+                for package in node.extra.get("scala_packages") or ("",)
+            )
+    if not packages:
+        return set()
+    return {
+        str(Path(file_path).relative_to(repo_root))
+        for file_path in ScalaDeclarations(store._conn).files_in_scope_of(packages)
+        if Path(file_path).is_relative_to(repo_root)
     }
 
 
@@ -3712,6 +3760,10 @@ def incremental_update(
                 dependent_files.add(str(Path(d).relative_to(repo_root)))
             except ValueError:
                 dependent_files.add(d)
+
+    dependent_files |= _scala_readers_of_changed_declarations(
+        store, parser, repo_root, changed_files, ignore_patterns,
+    ) - set(changed_files)
 
     # Combine changed + dependent
     all_files = set(changed_files) | dependent_files | (identity_pending or set())
