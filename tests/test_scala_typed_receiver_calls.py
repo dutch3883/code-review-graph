@@ -1071,6 +1071,25 @@ def test_a_test_found_by_name_only_is_marked_like_the_same_row_of_callers_of(tmp
 
 
 @pytest.mark.parametrize("pattern", ["callers_of", "tests_for"])
+@pytest.mark.parametrize("resolution, listed", [
+    ("direct", {"ReachSpec.calling"}), ("unresolved", {"UnreachSpec.calling"}),
+])
+def test_a_resolution_filter_keeps_the_same_rows_in_both_patterns(
+    tmp_path, pattern, resolution, listed,
+):
+    _build_committed(tmp_path, {
+        _KEEPER: _KEEPER_TRAIT,
+        "src/test/scala/elsewhere/UnreachSpec.scala": _UNREACHABLE_SPEC,
+        "src/test/scala/store/ReachSpec.scala": _REACHING_SPEC,
+    })
+    target = f"{(tmp_path.resolve() / _KEEPER).as_posix()}::Keeper.count"
+
+    result = query_graph(pattern, target, repo_root=str(tmp_path), resolution=resolution)
+
+    assert {row["qualified_name"].rsplit("::", 1)[-1] for row in result["results"]} == listed
+
+
+@pytest.mark.parametrize("pattern", ["callers_of", "tests_for"])
 def test_the_count_of_name_only_rows_is_in_the_confidence_of_both_patterns(tmp_path, pattern):
     _build_committed(tmp_path, {
         _KEEPER: _KEEPER_TRAIT,
@@ -1091,6 +1110,7 @@ package conf
 class Conf {
   trait Keeper {
     def count(key: String): Int = 1
+    def limit: Int = 1
   }
 }
 """
@@ -1101,11 +1121,6 @@ class Conf {
         "package elsewhere\n\nimport store.{Types => T}\n\n"
         "class Caller(k: T.Inner) {\n  def calling = k.go(\"a\")\n}\n",
         ("store/Types.scala", "Types.Inner.go"), id="renamed-import",
-    ),
-    pytest.param(
-        "package elsewhere\n\nclass Caller(cfg: conf.Conf) {\n"
-        "  def calling(k: cfg.Keeper) = k.count(\"a\")\n}\n",
-        ("conf/Conf.scala", "Conf.Keeper.count"), id="path-through-a-value",
     ),
 ])
 def test_a_call_whose_type_path_the_graph_cannot_place_is_still_found_by_the_types_name(
@@ -1118,72 +1133,139 @@ def test_a_call_whose_type_path_the_graph_cannot_place_is_still_found_by_the_typ
     assert _callers(tmp_path, *member) == {"Caller.calling"}
 
 
-@pytest.mark.parametrize("shadow, calling", [
+def test_a_type_path_through_a_value_stays_unbound_and_is_listed_by_name_only(tmp_path):
+    _build_committed(tmp_path, {
+        "conf/Conf.scala": _CONF,
+        "elsewhere/Shadow.scala": (
+            "package elsewhere\n\nclass Shadow(cfg: conf.Conf) {\n"
+            "  def f(k: cfg.Keeper) = k.count(\"a\")\n}\n"
+        ),
+    })
+    target = f"{(tmp_path.resolve() / 'conf/Conf.scala').as_posix()}::Conf.Keeper.count"
+
+    assert _stored_calls(tmp_path) == {"Shadow.f": "count"}
+    result = query_graph("callers_of", target, repo_root=str(tmp_path))
+    assert {
+        row["qualified_name"].rsplit("::", 1)[-1]: row.get("target_resolution")
+        for row in result["results"]
+    } == {"Shadow.f": "unresolved"}
+
+
+_SETTINGS = "package config\n\nclass Settings {\n  def timeout = 1\n}\n"
+
+
+@pytest.mark.parametrize("svc", [
     pytest.param(
-        "class Shadow(store: conf.Conf) {", "conf/Conf.scala::Conf.Keeper.count",
-        id="typed-value",
+        "class Svc(settings: config.Settings) {\n"
+        "  def reading(config: Int) = settings.timeout\n}\n",
+        id="method-parameter",
     ),
-    pytest.param("class Shadow(store: Missing) {", "count", id="value-of-an-unknown-type"),
+    pytest.param(
+        "class Svc(settings: config.Settings) {\n"
+        "  def reading = {\n    val config = 1\n    settings.timeout\n  }\n}\n",
+        id="local-value",
+    ),
+    pytest.param(
+        "class Svc(settings: config.Settings) {\n"
+        "  def reading: Int => Int = config => settings.timeout\n}\n",
+        id="lambda-parameter",
+    ),
+    pytest.param(
+        "class Svc(settings: config.Settings) {\n"
+        "  def reading(x: Any) = x match {\n    case config: Int => settings.timeout\n  }\n}\n",
+        id="pattern-binding",
+    ),
+    pytest.param(
+        "class Svc(config: config.Settings) {\n  def reading = config.timeout\n}\n",
+        id="the-value-itself",
+    ),
 ])
-def test_a_type_path_that_starts_with_a_value_is_not_a_package_path(
-    tmp_path, shadow, calling,
+def test_a_value_named_like_the_package_of_a_type_path_leaves_the_type_in_the_package(
+    tmp_path, svc,
 ):
+    _build_committed(tmp_path, {
+        "config/Settings.scala": _SETTINGS,
+        "elsewhere/Svc.scala": f"package elsewhere\n\n{svc}",
+    })
+
+    assert _call_edges(tmp_path) == {
+        ("elsewhere/Svc.scala::Svc.reading", "config/Settings.scala::Settings.timeout"),
+    }
+
+
+def test_a_value_declared_after_a_type_path_does_not_move_the_type_into_its_own(tmp_path):
     _build_committed(tmp_path, {
         _KEEPER: _KEEPER_TRAIT,
         "conf/Conf.scala": _CONF,
-        "elsewhere/Shadow.scala": (
-            f"package elsewhere\n\n{shadow}\n"
-            "  def calling(k: store.Keeper) = k.count(\"a\")\n"
-            "  def reading(k: store.Keeper) = k.limit\n}\n"
+        "elsewhere/Svc.scala": (
+            "package elsewhere\n\nclass Svc(k: store.Keeper) {\n"
+            "  def reading(store: conf.Conf) = k.limit\n}\n"
         ),
     })
 
-    calls = _stored_calls(tmp_path)
-    assert calls.get("Shadow.calling") == calling
-    assert "Shadow.reading" not in calls
+    assert _call_edges(tmp_path) == {
+        ("elsewhere/Svc.scala::Svc.reading", "store/Keeper.scala::Keeper.limit"),
+    }
 
 
-def test_a_type_path_that_starts_with_a_value_of_no_declared_type_binds_nothing(tmp_path):
-    _build_committed(tmp_path, {
-        _KEEPER: _KEEPER_TRAIT,
-        "elsewhere/Shadow.scala": (
-            "package elsewhere\n\nclass Shadow {\n  val store = Shadow.made()\n"
-            "  def calling(k: store.Keeper) = k.count(\"a\")\n}\n"
-        ),
-    })
-
-    assert _stored_calls(tmp_path)["Shadow.calling"] == "count"
-
-
-@pytest.mark.parametrize("caller, calling", [
+@pytest.mark.parametrize("caller", [
     pytest.param(
         "class Caller {\n  def calling(store: store.Keeper) = store.count(\"a\")\n}\n",
-        "store/Keeper.scala::Keeper.count", id="named-like-the-package-of-its-own-type",
+        id="named-like-the-package-of-its-own-type",
     ),
     pytest.param(
         "class Caller {\n"
         "  def calling(store: Int, k: store.Keeper) = k.count(\"a\")\n}\n",
-        "store/Keeper.scala::Keeper.count", id="beside-a-parameter-named-like-the-package",
-    ),
-    pytest.param(
-        "class Caller {\n"
-        "  def calling(store: conf.Conf)(k: store.Keeper) = k.count(\"a\")\n}\n",
-        "conf/Conf.scala::Conf.Keeper.count", id="after-a-list-that-declares-the-value",
-    ),
-    pytest.param(
-        "class Caller(store: conf.Conf) {\n"
-        "  def calling(store: store.Keeper) = store.count(\"a\")\n}\n",
-        "conf/Conf.scala::Conf.Keeper.count", id="hiding-the-outer-value-its-type-is-nested-in",
+        id="beside-a-parameter-named-like-the-package",
     ),
 ])
-def test_a_parameter_is_not_in_scope_of_the_types_of_its_own_list(tmp_path, caller, calling):
+def test_a_parameter_type_path_names_the_package_whatever_its_list_declares(tmp_path, caller):
     _build_committed(tmp_path, {
         _KEEPER: _KEEPER_TRAIT,
         "conf/Conf.scala": _CONF,
         "elsewhere/Caller.scala": f"package elsewhere\n\n{caller}",
     })
 
-    assert _stored_calls(tmp_path).get("Caller.calling") == calling
+    assert _stored_calls(tmp_path) == {"Caller.calling": "store/Keeper.scala::Keeper.count"}
+
+
+@pytest.mark.parametrize("shadow", [
+    pytest.param(
+        "class Shadow(store: conf.Conf) {\n"
+        "  def f(k: store.Keeper) = k.count(\"a\")\n}\n",
+        id="class-parameter",
+    ),
+    pytest.param(
+        "class Shadow {\n"
+        "  def f(store: conf.Conf)(k: store.Keeper) = k.count(\"a\")\n}\n",
+        id="earlier-parameter-list",
+    ),
+    pytest.param(
+        "class Shadow(store: conf.Conf) {\n"
+        "  def f(store: store.Keeper) = store.count(\"a\")\n}\n",
+        id="parameter-hiding-the-outer-value",
+    ),
+    pytest.param(
+        "class Shadow(store: Missing) {\n"
+        "  def f(k: store.Keeper) = k.count(\"a\")\n}\n",
+        id="value-of-an-unknown-type",
+    ),
+    pytest.param(
+        "class Shadow {\n  val store = Shadow.made()\n"
+        "  def f(k: store.Keeper) = k.count(\"a\")\n}\n",
+        id="value-of-no-declared-type",
+    ),
+])
+def test_known_limit_a_value_that_shadows_a_package_still_reads_as_the_package(
+    tmp_path, shadow,
+):
+    _build_committed(tmp_path, {
+        _KEEPER: _KEEPER_TRAIT,
+        "conf/Conf.scala": _CONF,
+        "elsewhere/Shadow.scala": f"package elsewhere\n\n{shadow}",
+    })
+
+    assert _stored_calls(tmp_path)["Shadow.f"] == "store/Keeper.scala::Keeper.count"
 
 
 def test_a_reader_already_in_the_change_list_is_read_again_for_a_new_member(tmp_path):

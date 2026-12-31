@@ -4382,10 +4382,6 @@ class _ScalaMemberField(str):
     """
 
 
-class _ScalaPlacedPath(str):
-    """A Scala type path whose first name is already known not to be the value in scope."""
-
-
 def _scala_parameterless_members(owner, function_types: set[str]) -> set[str]:
     """Names of the members of a class, trait or object declared with no parameter list."""
     body = owner.child_by_field_name("body")
@@ -9332,8 +9328,6 @@ class CodeParser:
                 if language != "scala":
                     scoped.update(class_fields)
                 scoped.update(self._collect_function_typed_parameters(node, language))
-                if language == "scala":
-                    scoped.update(self._scala_paths_through_a_sibling_name(node, bindings))
                 for child in node.children:
                     walk(child, scoped, class_fields, depth + 1)
                 return
@@ -9408,12 +9402,7 @@ class CodeParser:
                     walk(child, bindings, class_fields, depth + 1)
                 for name in assigned_names:
                     bindings.pop(name, None)
-                bindings.update(
-                    (name, bound) for name, bound in new_bindings.items()
-                    # Its function has placed this parameter's path already.
-                    if not isinstance(bindings.get(name), _ScalaPlacedPath)
-                    or node.type != "parameter"
-                )
+                bindings.update(new_bindings)
                 return
 
             if node.type in call_types:
@@ -9435,15 +9424,6 @@ class CodeParser:
                         class_fields.get(receiver) if this_field else bindings.get(receiver)
                     )
                     evidence = "typed_receiver"
-                    if (
-                        language == "scala" and type_name and "." in type_name
-                        and not isinstance(type_name, _ScalaPlacedPath)
-                    ):
-                        head, _, nested = type_name.partition(".")
-                        if head in bindings:
-                            # ``k: cfg.Keeper`` is a type nested in the type of the
-                            # value ``cfg``, whatever package is also named ``cfg``.
-                            type_name = f"{bindings[head]}.{nested}" if bindings[head] else ""
                     if isinstance(type_name, _PhpContainerBinding):
                         # Edge extras hold plain strings.
                         type_name, evidence = str(type_name), "container_receiver"
@@ -9624,31 +9604,6 @@ class CodeParser:
 
         visit(function_node)
         return bindings
-
-    def _scala_paths_through_a_sibling_name(
-        self, function_node, outer: dict[str, str],
-    ) -> dict[str, str]:
-        """Parameters whose type path starts with the name of a parameter of the same list.
-
-        A parameter is in scope of the lists after its own, not of its own list:
-        there the name is still the outer value, or else a package.
-        """
-        placed: dict[str, str] = {}
-        for clause in function_node.children:
-            if clause.type != "parameters":
-                continue
-            declared: dict[str, str] = {}
-            for parameter in clause.named_children:
-                declared.update(self._typed_bindings_from_node(parameter, "scala"))
-            for name, written in declared.items():
-                head, _, nested = written.partition(".")
-                if not nested or head not in declared:
-                    continue
-                placed[name] = _ScalaPlacedPath(
-                    written if head not in outer
-                    else f"{outer[head]}.{nested}" if outer[head] else "",
-                )
-        return placed
 
     def _collect_ts_parameter_properties(self, constructor_node) -> dict[str, str]:
         """Return TypeScript constructor parameters that declare fields."""

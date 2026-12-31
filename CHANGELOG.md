@@ -16,12 +16,12 @@
   call. A type written with a path (`keeper: store.Keeper`, `keeper: Types.Inner`) is
   the declaration that path means from the file. For a type of that name in a package
   the file does not see, a call is stored unbound and a read leaves no edge; a read used
-  to bind to it by its name alone. A path that starts with a value in scope
-  (`k: cfg.Keeper` beside `cfg: conf.Conf`) is the type nested in that value's declared
-  type, not in a package called `cfg`; when the value has no declared type nothing is
-  bound. A parameter is not in scope of the types of its own parameter list, so
-  `def run(store: store.Keeper)` names the `Keeper` of package `store`, or of an outer
-  value `store` when there is one. Known limits: `callers_of` and `tests_for` still match a call stored unbound, on
+  to bind to it by its name alone. Known limits: a written path is always read as a
+  type path, never as a path through a value, so `k: cfg.Keeper` beside
+  `cfg: conf.Conf` leaves a call on `k` unbound and a read with no edge, and
+  `k: store.Keeper` beside a value `store: conf.Conf` binds to the `Keeper` of a package
+  `store` the file sees, which is wrong: the value hides the package.
+  `callers_of` and `tests_for` still match a call stored unbound, on
   a typed value or on a named object (`Registry.keyOf("k")`), by the last name of the
   type it wrote, so `k: T.Inner` under `import app.store.{Types => T}` is listed for
   every `Inner` that declares the method; such rows carry
@@ -37,7 +37,8 @@
   writes no test node, so it listed none. A row matched by name only carries the same
   `target_resolution: unresolved` as in `callers_of`. The count of those rows is in
   `confidence`, the field `callers_of` uses ("1 of 2 tests matches by name only and may
-  be wrong"), and in the summary.
+  be wrong"), and in the summary. `resolution="direct"` leaves those rows out and
+  `resolution="unresolved"` keeps only them, as in `callers_of`.
 - Scala: when an `update` changes what a Scala file declares, or adds or removes the
   file, the other indexed Scala files that write a changed name are read again. What a
   file declares is compared as stored before and after the update: each declaration's
@@ -51,10 +52,11 @@
   the last commit is, is searched like any other. A read of a
   member that does not exist leaves no edge, so a member renamed away and back, a file
   deleted and restored, or a member added later left `callers_of` and `tests_for` short
-  of a full build until each reading file was edited. Known limits: at most 500 such
-  files are read again in one update (the first 500 by path, with a warning that gives
-  the count). The rest are recorded and read again by the next update that has a
-  changed or removed file; until then they keep their edges and no answer says so. A
+  of a full build until each reading file was edited. Known limits: the update that
+  finds them reads at most 500 such files again (the first 500 by path, with a warning
+  that gives the count). The files past 500 are recorded and all read again, with no
+  cap, by the next update that has a changed or removed file; until then they keep
+  their edges and no answer says so. A
   name written only in a comment or a string still counts.
 - Scala: a member `val`, `lazy val`, `implicit val` or named `given` of a class, trait,
   object or enum is a node of its owner, so `callers_of Registry.entries` and

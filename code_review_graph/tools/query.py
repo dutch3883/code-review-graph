@@ -1090,7 +1090,8 @@ def query_graph(
         detail_level: "standard" (full output) or "minimal" (summary only).
         max_results: Maximum results to return. Minimal mode additionally caps
             visible results at five and reports the exact omitted count.
-        resolution: For callers_of/callees_of/references_to, filter rows by how
+        resolution: For callers_of/callees_of/references_to, and the Scala
+            callers tests_for lists, filter rows by how
             certain the edge's target attribution is. "all" (default) keeps
             both, "direct" keeps only calls bound to an indexed node, and
             "unresolved" keeps only the bare-name matches.
@@ -1645,6 +1646,10 @@ def query_graph(
             if node and node.language == "scala":
                 for e, caller, certain in calls_of_target():
                     if not caller.is_test or caller.qualified_name in seen:
+                        continue
+                    if resolution == RESOLUTION_DIRECT and not certain:
+                        continue
+                    if resolution == RESOLUTION_UNRESOLVED and certain:
                         continue
                     result = mark_name_only(node_to_dict(caller), certain)
                     result["indirect"] = False
