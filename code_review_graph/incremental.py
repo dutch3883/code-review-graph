@@ -54,7 +54,8 @@ from .constants import (
 from .csharp_resolver import restore_csharp_references
 from .errors import ChangeDiscoveryError, GraphRootMismatchError, GraphStoreError
 from .git_runner import run_git
-from .graph import GraphStore
+from .graph import _SCALA_FILE_SUFFIX, GraphStore
+from .inheritance import scala_declarations_of_file
 from .locking import WriteLock, write_lock_path
 
 if TYPE_CHECKING:
@@ -356,12 +357,13 @@ _NESTED_SCOPE_UNCHANGED_LANGUAGES = ("python", "cpp", "julia", "ruby", "csharp")
 JAVA_RECORD_IDENTITY_VERSION = "1"
 _JAVA_RECORD_METADATA_KEY = "java_record_identity_version"
 _JAVA_RECORD_WORD_RE = re.compile(rb"\brecord\b")
-# A Scala file records the packages it declares and each use of a type, and
-# both are bound across files by package. A graph built before holds them for
-# no file, so every Scala file reparses once, retried through the nested-scope
-# pending list.
-SCALA_PACKAGE_IDENTITY_VERSION = "1"
+# A Scala file records the packages it declares and each use of a type, both
+# bound across files by package, and a node for each member value. A graph built
+# before holds them for no file, so every Scala file reparses once, retried
+# through the nested-scope pending list.
+SCALA_PACKAGE_IDENTITY_VERSION = "5"
 _SCALA_PACKAGE_METADATA_KEY = "scala_package_identity_version"
+_SCALA_WORD_RE = re.compile(rb"[\w$]+")
 _CPP_IDENTITY_PENDING_KEY = "cpp_identity_pending"
 _DEPENDENTS_PENDING_KEY = "dependents_reparse_pending"
 
@@ -408,6 +410,51 @@ def _indexed_scala_files(store: GraphStore, repo_root: Path) -> set[str]:
     }
 
 
+def _scala_files_writing(
+    store: GraphStore, repo_root: Path, names: set[str], already_read: set[str],
+    ignore_patterns: list[str],
+) -> set[str]:
+    """Indexed Scala files, outside *already_read*, whose text has one of *names* as a word.
+
+    A read of a member that does not exist leaves no edge, so no edge leads from
+    the member, once declared, back to the file that reads it.
+    """
+    spelled = {name.encode() for name in names}
+    words = {name for name in spelled if _SCALA_WORD_RE.fullmatch(name)}
+    # Backtick, operator and non-ASCII names are no word token; they are few.
+    other = re.compile(
+        rb"(?<![\w$])(?:%s)(?![\w$])" % b"|".join(map(re.escape, sorted(spelled - words))),
+    ) if spelled - words else None
+    writing: set[str] = set()
+    if not spelled:
+        return writing
+    for rel_path in sorted(_indexed_scala_files(store, repo_root) - already_read):
+        path = repo_root / rel_path
+        if path.is_symlink() or _should_ignore(rel_path, ignore_patterns):
+            continue
+        try:
+            source = path.read_bytes()
+        except OSError:
+            continue
+        if not words.isdisjoint(_SCALA_WORD_RE.findall(source)) or (
+            other is not None and other.search(source)
+        ):
+            writing.add(rel_path)
+    return writing
+
+
+def _scala_readers_within_cap(writing: set[str]) -> tuple[set[str], set[str]]:
+    """Split *writing* into the files to read again now and those left to the next update."""
+    if len(writing) <= _MAX_DEPENDENT_FILES:
+        return writing, set()
+    logger.warning(
+        "%d Scala files write a changed name; reading %d of them again",
+        len(writing), _MAX_DEPENDENT_FILES,
+    )
+    now = set(sorted(writing)[:_MAX_DEPENDENT_FILES])
+    return now, writing - now
+
+
 def _java_record_files(store: GraphStore, repo_root: Path) -> set[str]:
     """Java files that may declare a record, which graphs before #1247 did not index.
 
@@ -430,7 +477,7 @@ def _java_record_files(store: GraphStore, repo_root: Path) -> set[str]:
 
 
 def _load_dependents_pending(store: GraphStore) -> set[str]:
-    """Importers whose forced re-parse failed, for the next update to retry.
+    """Dependents an update failed to read again or left past its cap, for the next one.
 
     Their seed's new hash is already stored, so nothing else would find them.
     """
@@ -3713,6 +3760,15 @@ def incremental_update(
             except ValueError:
                 dependent_files.add(d)
 
+    scala_declared_before = {
+        path: scala_declarations_of_file(store.get_nodes_by_file(path))
+        for path in {
+            *(normalize_file_path(repo_root / rel_path) for rel_path in changed_files),
+            *stale_files,
+        }
+        if path.endswith(_SCALA_FILE_SUFFIX)
+    }
+
     # Combine changed + dependent
     all_files = set(changed_files) | dependent_files | (identity_pending or set())
     remaining_identity = set(identity_pending or [])
@@ -3839,54 +3895,54 @@ def incremental_update(
     use_serial = os.environ.get("CRG_SERIAL_PARSE", "") == "1"
     parsed_files = 0
 
-    if use_serial or len(to_parse) < 8:
-        for rel_path in to_parse:
-            abs_path = repo_root / rel_path
-            try:
-                source = abs_path.read_bytes()
-                fhash = hashlib.sha256(source).hexdigest()
-                nodes, edges = parser.parse_bytes(abs_path, source)
-            except (OSError, PermissionError) as e:
-                errors.append({"file": rel_path, "error": str(e)})
-                continue
-            except Exception as e:
-                logger.warning("Error parsing %s: %s", rel_path, e)
-                errors.append({"file": rel_path, "error": str(e)})
-                continue
-            # Parse succeeded: note this file's flows, then replace its nodes.
-            # Same reasoning as the serial loop in full_build: a failed write
-            # is not a failed parse. Letting it propagate stops the update
-            # before the freshness anchor is advanced, so the next run still
-            # sees this file as changed.
-            store_parsed(rel_path, nodes, edges, fhash)
-            remaining_identity.discard(rel_path)
-            parsed_files += 1
-            total_nodes += len(nodes)
-            total_edges += len(edges)
-    else:
-        # See full-build comment above for executor kind rationale.
-        _prewarm_parser_probes(parser, to_parse)
-        args_list = [(rel_path, str(repo_root)) for rel_path in to_parse]
-        with _parse_executor(_MAX_PARSE_WORKERS) as executor:
-            with closing(_bounded_parse_results(
-                executor,
-                args_list,
-                max_outstanding=2 * _MAX_PARSE_WORKERS,
-            )) as results:
-                for rel_path, nodes, edges, error, fhash in results:
-                    if error:
-                        logger.warning("Error parsing %s: %s", rel_path, error)
-                        errors.append({"file": rel_path, "error": error})
-                        continue
-                    store_parsed(rel_path, nodes, edges, fhash)
-                    remaining_identity.discard(rel_path)
-                    parsed_files += 1
-                    total_nodes += len(nodes)
-                    total_edges += len(edges)
+    def parse_and_store(to_parse: list[str]) -> None:
+        nonlocal parsed_files, total_nodes, total_edges
+        if use_serial or len(to_parse) < 8:
+            for rel_path in to_parse:
+                abs_path = repo_root / rel_path
+                try:
+                    source = abs_path.read_bytes()
+                    fhash = hashlib.sha256(source).hexdigest()
+                    nodes, edges = parser.parse_bytes(abs_path, source)
+                except (OSError, PermissionError) as e:
+                    errors.append({"file": rel_path, "error": str(e)})
+                    continue
+                except Exception as e:
+                    logger.warning("Error parsing %s: %s", rel_path, e)
+                    errors.append({"file": rel_path, "error": str(e)})
+                    continue
+                # Parse succeeded: note this file's flows, then replace its nodes.
+                # Same reasoning as the serial loop in full_build: a failed write
+                # is not a failed parse. Letting it propagate stops the update
+                # before the freshness anchor is advanced, so the next run still
+                # sees this file as changed.
+                store_parsed(rel_path, nodes, edges, fhash)
+                remaining_identity.discard(rel_path)
+                parsed_files += 1
+                total_nodes += len(nodes)
+                total_edges += len(edges)
+        else:
+            # See full-build comment above for executor kind rationale.
+            _prewarm_parser_probes(parser, to_parse)
+            args_list = [(rel_path, str(repo_root)) for rel_path in to_parse]
+            with _parse_executor(_MAX_PARSE_WORKERS) as executor:
+                with closing(_bounded_parse_results(
+                    executor,
+                    args_list,
+                    max_outstanding=2 * _MAX_PARSE_WORKERS,
+                )) as results:
+                    for rel_path, nodes, edges, error, fhash in results:
+                        if error:
+                            logger.warning("Error parsing %s: %s", rel_path, error)
+                            errors.append({"file": rel_path, "error": error})
+                            continue
+                        store_parsed(rel_path, nodes, edges, fhash)
+                        remaining_identity.discard(rel_path)
+                        parsed_files += 1
+                        total_nodes += len(nodes)
+                        total_edges += len(edges)
 
-    failed_dependents = dependent_files & {error["file"] for error in errors}
-    if failed_dependents != dependents_pending:
-        store.set_metadata(_DEPENDENTS_PENDING_KEY, json.dumps(sorted(failed_dependents)))
+    parse_and_store(to_parse)
 
     removed_files = 0
     to_remove = sorted(set(missing_paths) | set(stale_files))
@@ -3901,6 +3957,36 @@ def incremental_update(
         removed_files = store.remove_files_permanently(
             to_remove, stored_paths=True,
         )
+
+    # Here, not with the other dependents: what a changed file declares now is
+    # known only once it is stored, or removed.
+    scala_readers, scala_readers_left = _scala_readers_within_cap(_scala_files_writing(
+        store, repo_root,
+        {
+            declaration.name
+            for path, before in scala_declared_before.items()
+            for declaration in before ^ scala_declarations_of_file(store.get_nodes_by_file(path))
+        },
+        set(to_parse), ignore_patterns,
+    ))
+    dependent_files |= scala_readers
+    all_files |= scala_readers
+    edges_only.update(
+        (rel_path, stored[0].file_hash)
+        for rel_path in scala_readers
+        if (stored := store.get_nodes_by_file(str(repo_root / rel_path)))
+        and stored[0].file_hash
+    )
+    community_by_qn.update(capture_community_assignments(
+        store, expand_changed_file_paths(store, sorted(scala_readers), repo_root=repo_root),
+    ))
+    parse_and_store(sorted(scala_readers))
+
+    unread_dependents = (
+        dependent_files & {error["file"] for error in errors}
+    ) | scala_readers_left
+    if unread_dependents != dependents_pending:
+        store.set_metadata(_DEPENDENTS_PENDING_KEY, json.dumps(sorted(unread_dependents)))
 
     # Remap surviving community IDs onto replacement nodes, drop orphan flow
     # rows, and remove community rows that no longer have any members.

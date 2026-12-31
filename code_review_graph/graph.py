@@ -881,6 +881,9 @@ _RECEIVER_EVIDENCE_KEYS = frozenset({
 })
 
 
+_SCALA_FILE_SUFFIX = ".scala"
+
+
 def _named_owner(edge_extra: dict) -> Optional[str]:
     """The type a call's receiver names outright, as in ``Outer.Inner.create(1)``."""
     owner = edge_extra.get("receiver_type")
@@ -900,6 +903,48 @@ def _same_owner(parent_name: Optional[str], owner: str) -> bool:
     want = owner.split(".")
     depth = min(len(have), len(want))
     return have[-depth:] == want[-depth:]
+
+
+def _scala_members_read(
+    edge_extra: dict,
+    name: str,
+    members: list[tuple[str, str]],
+    parent_lookup: dict[str, str | None],
+    reader_class: str,
+    reader_file: str,
+    imports: dict[str, str],
+    declarations: ScalaDeclarations,
+) -> list[str]:
+    """Which of *members* (qualified name, file) a Scala read without ``()`` names.
+
+    ``value.name`` reads a member of the value's declared type. ``Obj.name`` reads a
+    member of the one declaration the file's package and imports make of ``Obj``. A
+    bare ``name`` reads a member of the reader's own class or one a member import
+    brings in. A member's name alone is never evidence.
+    """
+    named_owner = _named_owner(edge_extra)
+    if named_owner is not None:
+        declaration = declarations.named_type(named_owner, reader_file, imports)
+        return [
+            qualified for qualified, _ in members
+            if qualified.rpartition(".")[0] == declaration
+        ]
+    receiver_type = edge_extra.get("receiver_type")
+    if receiver_type:
+        return declarations.value_members(
+            declarations.named_type(receiver_type, reader_file, imports),
+            [qualified for qualified, _ in members],
+        )
+    if _RECEIVER_EVIDENCE_KEYS.intersection(edge_extra):
+        return []
+    return [
+        qualified for qualified, member_file in members
+        if (owner := parent_lookup[qualified])
+        and (
+            (reader_class and qualified.rpartition(".")[0] == reader_class)
+            or declarations.imports_member(imports.values(), member_file, owner, name)
+        )
+    ]
 
 
 def _load_edge_extra(extra: Optional[str]) -> dict:
@@ -1885,9 +1930,16 @@ class GraphStore:
             return known[base]
 
         updates: list[tuple[str, str, str, float, str, str | None, int]] = []
+        scala: list[ScalaDeclarations] = []
 
         def settle(row: sqlite3.Row, column: str, extra: dict, base: str) -> None:
             candidates = current(base)
+            if extra.get("receiver_resolution") == "typed_receiver_unresolved":
+                # A Scala value has its class's member, whatever the companion declares.
+                scala[:] = scala or [ScalaDeclarations(conn)]
+                candidates = scala[0].value_members(
+                    base.rpartition(".")[0], candidates,
+                ) or candidates
             endpoint = row[column]
             if len(candidates) > 1:
                 new_endpoint = _plain_collision_name(base)
@@ -3461,7 +3513,8 @@ class GraphStore:
         """
         receiver = edge_extra.get("receiver")
         owner: Optional[str]
-        if edge_extra.get("receiver_resolution") == "typed_receiver_unresolved":
+        on_typed_value = edge_extra.get("receiver_resolution") == "typed_receiver_unresolved"
+        if on_typed_value:
             receiver_type = edge_extra.get("receiver_type")
             owner = (
                 inheritance.resolve_type(receiver_type, context_file, caller_language)
@@ -3492,7 +3545,9 @@ class GraphStore:
             return None
 
         if receiver not in _SUPER_RECEIVERS:
-            own = inheritance.method_of(owner, bare_name)
+            # ``this.m()`` inside an object reaches its members; a typed value never does.
+            declared_by = inheritance.value_method if on_typed_value else inheritance.method_of
+            own = declared_by(owner, bare_name)
             if own is not None:
                 return [own], None
         inherited = inheritance.inherited_method(owner, bare_name)
@@ -3707,8 +3762,10 @@ class GraphStore:
                 and isinstance(edge_extra.get("receiver_type"), str)
             ):
                 # ``pet.getName()`` on a ``Pet`` the resolver could not place:
-                # still only a ``Pet`` method by that name.
-                owner = edge_extra["receiver_type"]
+                # still only a ``Pet`` method by that name. A written path
+                # (``T.Inner``) may start with an alias or a value, so only
+                # its last name is compared.
+                owner = edge_extra["receiver_type"].rpartition(".")[2]
             if owner is None:
                 return True
             # The call named a class: ``h.hashCode()`` on a ``Helper``, or
@@ -4673,7 +4730,7 @@ class GraphStore:
         # into memory (millions of rows on large graphs, issue #721).
         bare_edges = conn.execute(select_sql, (kind,))
         inheritance = InheritanceIndex(conn, import_targets, raw_imports)
-        scala = ScalaDeclarations(conn)
+        scala = inheritance.scala
         # The function making the call: the edge's source for CALLS, and its
         # target for TESTED_BY, whose source is the callee.
         caller_column = (
@@ -4777,7 +4834,10 @@ class GraphStore:
 
             context_file = edge["file_path"]
             caller = edge[caller_column]
-            caller_language = language_lookup.get(caller, "")
+            # A call in the body of a Scala class or file has no function as its caller.
+            caller_language = language_lookup.get(caller, "") or (
+                "scala" if context_file.endswith(_SCALA_FILE_SUFFIX) else ""
+            )
             caller_class = caller.rpartition(".")[0] if parent_lookup.get(caller) else ""
             if not inheritance.is_class(caller_class):
                 caller_class = ""
@@ -4791,12 +4851,16 @@ class GraphStore:
             class_backed: tuple[list[str], str | None] | None
             is_read = edge_extra.get(CALL_SYNTAX_KEY) == CALL_SYNTAX_PARENLESS
             if is_read:
-                receiver_type = edge_extra.get("receiver_type")
-                class_backed = [
-                    qualified for qualified, _ in candidates
-                    if receiver_type and qualified in parameterless
-                    and _same_owner(parent_lookup[qualified], receiver_type)
-                ], None
+                class_backed = _scala_members_read(
+                    edge_extra,
+                    bare_name,
+                    [candidate for candidate in candidates if candidate[0] in parameterless],
+                    parent_lookup,
+                    caller_class,
+                    context_file,
+                    raw_imports.get(context_file, {}),
+                    scala,
+                ), None
             else:
                 class_backed = None if go_own else self._class_backed_candidates(
                     edge_extra, bare_name, caller_class, caller_language, context_file,

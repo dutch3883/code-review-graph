@@ -20,9 +20,13 @@ def test_methods_of_a_class_with_multiline_lambda_arguments_keep_their_class():
     classes = {
         (node.name, node.line_start, node.line_end) for node in nodes if node.kind == "Class"
     }
-    methods = {node.name: node.parent_name for node in nodes if node.kind == "Function"}
+    members = {node.name: node.parent_name for node in nodes if node.kind == "Function"}
     assert classes == {("T2", 3, 105), ("T2", 107, 124)}
-    assert methods == {"v9": "T2", "v44": "T2", "v62": "T2", "v75": "T2", "v82": "T2"}
+    assert members == dict.fromkeys(
+        ["v9", "v44", "v62", "v75", "v82"]
+        + ["v21", "v26", "v123", "v53", "v67", "v124", "v125", "v131"],
+        "T2",
+    )
 
 
 def test_scala_falls_back_to_the_bundled_grammar_without_the_current_one(monkeypatch):

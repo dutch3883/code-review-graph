@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 from collections import defaultdict, deque
+from collections.abc import Iterator
 from itertools import chain
 from pathlib import Path
 from typing import Any
@@ -1089,7 +1090,8 @@ def query_graph(
         detail_level: "standard" (full output) or "minimal" (summary only).
         max_results: Maximum results to return. Minimal mode additionally caps
             visible results at five and reports the exact omitted count.
-        resolution: For callers_of/callees_of/references_to, filter rows by how
+        resolution: For callers_of/callees_of/references_to, and the Scala
+            callers tests_for lists, filter rows by how
             certain the edge's target attribution is. "all" (default) keeps
             both, "direct" keeps only calls bound to an indexed node, and
             "unresolved" keeps only the bare-name matches.
@@ -1135,6 +1137,8 @@ def query_graph(
         total_results = 0
         # Results matched by a name or an unpinned call, not a traced edge.
         inferred_results = 0
+        indirect_results = 0
+        name_only_results = 0
         # (dedupe key, row, edge) for the call-site patterns, collected before
         # emission so repeats can be interleaved behind first sightings.
         call_sites: list[tuple[str, dict[str, Any], GraphEdge]] = []
@@ -1145,8 +1149,10 @@ def query_graph(
 
         def add_result(result: dict[str, Any], edge: Any | None = None) -> None:
             """Count every logical result but retain only the bounded prefix."""
-            nonlocal total_results, inferred_results
+            nonlocal total_results, inferred_results, indirect_results
             total_results += 1
+            if result.get("indirect"):
+                indirect_results += 1
             if result.get("inferred_by"):
                 inferred_results += 1
             if len(results) >= response_limit:
@@ -1164,12 +1170,18 @@ def query_graph(
                 node_cache[qualified] = store.get_node(qualified)
             return node_cache[qualified]
 
+        def mark_name_only(result: dict[str, Any], certain: bool) -> dict[str, Any]:
+            nonlocal name_only_results
+            if not certain:
+                result["target_resolution"] = RESOLUTION_UNRESOLVED
+                name_only_results += 1
+            return result
+
         def add_call_site(
             key: str, result: dict[str, Any], edge: GraphEdge, certain: bool,
         ) -> None:
             """Stage one call site, marking the uncertain ones."""
-            if not certain:
-                result["target_resolution"] = RESOLUTION_UNRESOLVED
+            mark_name_only(result, certain)
             if resolution == RESOLUTION_DIRECT and not certain:
                 return
             if resolution == RESOLUTION_UNRESOLVED and certain:
@@ -1333,7 +1345,8 @@ def query_graph(
 
         qn = node.qualified_name if node else target
 
-        if pattern == "callers_of":
+        def calls_of_target() -> Iterator[tuple[GraphEdge, GraphNode, bool]]:
+            """Each call of the target with its caller, and whether the edge names the target."""
             # Sources reached through the qualified target. A source found
             # here is proven, so the bare-name fallback below must not also
             # claim it; repeated calls from one source stay separate rows.
@@ -1343,53 +1356,54 @@ def query_graph(
                     caller = lookup_node(e.source_qualified)
                     if caller:
                         seen_sources.add(e.source_qualified)
-                        add_call_site(
-                            e.source_qualified, node_to_dict(caller), e,
-                            certain=True,
-                        )
+                        yield e, caller, True
             # Fallback: CALLS edges store unqualified target names
             # (e.g. "generateTestCode") while qn is fully qualified
             # (e.g. "file.ts::generateTestCode"). Search by plain name too.
-            if node:
-                cpp_overload_count = (
-                    store.count_nodes_by_name(
-                        node.name,
-                        language="cpp",
-                        kinds=("Function", "Test"),
-                    )
-                    if node.language == "cpp"
-                    else 0
-                )
-                for e in store.iter_edges_by_target_name(
+            if not node:
+                return
+            cpp_overload_count = (
+                store.count_nodes_by_name(
                     node.name,
-                    language=node.language or None,
+                    language="cpp",
+                    kinds=("Function", "Test"),
+                )
+                if node.language == "cpp"
+                else 0
+            )
+            for e in store.iter_edges_by_target_name(
+                node.name,
+                language=node.language or None,
+            ):
+                # A C++ overload set deliberately keeps the target bare.
+                # Its candidates support disambiguation, but do not prove
+                # that any one exact overload was called.
+                if (
+                    "ambiguous_targets" in e.extra
+                    or "unresolved_targets" in e.extra
+                    or (node.language == "cpp" and e.extra.get("receiver"))
                 ):
-                    # A C++ overload set deliberately keeps the target bare.
-                    # Its candidates support disambiguation, but do not prove
-                    # that any one exact overload was called.
-                    if (
-                        "ambiguous_targets" in e.extra
-                        or "unresolved_targets" in e.extra
-                        or (node.language == "cpp" and e.extra.get("receiver"))
-                    ):
-                        continue
-                    if cpp_overload_count > 1:
-                        continue
-                    # A bare target plus a matching name is not evidence that
-                    # this node was called: `some_dict.get(...)` writes the
-                    # target `get`. Where the parser recorded what the
-                    # receiver is, hold the fallback to the same rule the
-                    # endpoint resolver applies. See: #997
-                    if not store.receiver_evidence_admits(e.extra, node):
-                        continue
-                    if e.source_qualified in seen_sources:
-                        continue
-                    caller = lookup_node(e.source_qualified)
-                    if caller:
-                        add_call_site(
-                            e.source_qualified, node_to_dict(caller), e,
-                            certain=False,
-                        )
+                    continue
+                if cpp_overload_count > 1:
+                    continue
+                # A bare target plus a matching name is not evidence that
+                # this node was called: `some_dict.get(...)` writes the
+                # target `get`. Where the parser recorded what the
+                # receiver is, hold the fallback to the same rule the
+                # endpoint resolver applies. See: #997
+                if not store.receiver_evidence_admits(e.extra, node):
+                    continue
+                if e.source_qualified in seen_sources:
+                    continue
+                caller = lookup_node(e.source_qualified)
+                if caller:
+                    yield e, caller, False
+
+        if pattern == "callers_of":
+            for e, caller, certain in calls_of_target():
+                add_call_site(
+                    e.source_qualified, node_to_dict(caller), e, certain=certain,
+                )
 
         elif pattern == "references_to":
             seen_reference_sources: set[str] = set()
@@ -1627,6 +1641,20 @@ def query_graph(
                 result["inferred_by"] = "ambiguous_call"
                 add_result(result)
                 seen.add(test_qn)
+            # The Scala parser writes no Test node: a spec calls the symbol
+            # from a method or from the body of its file.
+            if node and node.language == "scala":
+                for e, caller, certain in calls_of_target():
+                    if not caller.is_test or caller.qualified_name in seen:
+                        continue
+                    if resolution == RESOLUTION_DIRECT and not certain:
+                        continue
+                    if resolution == RESOLUTION_UNRESOLVED and certain:
+                        continue
+                    result = mark_name_only(node_to_dict(caller), certain)
+                    result["indirect"] = False
+                    add_result(result, e)
+                    seen.add(caller.qualified_name)
             # Also search by naming convention
             name = node.name if node else target
             cpp_overload_set = bool(
@@ -1827,6 +1855,11 @@ def query_graph(
                 f"Found {total_results} result(s) "
                 f"for {pattern}('{shown_target}')"
             )
+        if indirect_results:
+            summary += (
+                f": {total_results - indirect_results} direct, {indirect_results} indirect "
+                "(tests of something it calls)"
+            )
         if results_omitted:
             summary += f" — showing {len(results)}, {results_omitted} omitted"
         if same_name_tests:
@@ -1835,6 +1868,12 @@ def query_graph(
             # Say it where it is read first: a guessed test link is not a
             # traced one, and an agent should not report it as coverage.
             summary += f"; {inferred_results} of them guesses (see inferred_by)"
+        name_only_verb = "matches" if name_only_results == 1 else "match"
+        if pattern == "tests_for" and name_only_results:
+            summary += (
+                f"; {name_only_results} of them {name_only_verb} by name only and may be "
+                "wrong (see target_resolution)"
+            )
 
         # A zero here is the dangerous direction: agents read it as "none
         # exist" and either conclude wrongly or fall back to grepping the
@@ -1850,6 +1889,11 @@ def query_graph(
             confidence = unbound_inheritors_note(
                 node.name, [e.target_qualified for e in unbound_inheritance],
             )
+        elif pattern == "tests_for" and name_only_results:
+            confidence = (
+                f"{name_only_results} of {total_results} tests {name_only_verb} by name only "
+                "and may be wrong (see target_resolution)"
+            )
         elif resolution == RESOLUTION_ALL:
             confidence = guessed_calls_confidence(resolution_split)
 
@@ -1859,6 +1903,8 @@ def query_graph(
                 # Present only on the rows that are guesses, so a traced row
                 # pays nothing for it.
                 result_fields += ("inferred_by",)
+            if pattern == "tests_for":
+                result_fields += ("target_resolution",)
             if pattern in _CALL_SITE_PATTERNS:
                 # The line is what turns a name into a location, and it costs
                 # one integer. ``target_resolution`` appears only on the rows

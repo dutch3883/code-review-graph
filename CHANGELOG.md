@@ -4,6 +4,90 @@
 
 ### Fixed
 
+- Scala: a call or a read on a value with a declared type (`keeper.hold("a")(1)` on
+  `keeper: Keeper`) binds to the member of the one `Keeper` the file means: declared in
+  the file, named by an import, brought in by a wildcard import, or in the file's own or
+  an enclosing package. It stayed unbound when `Keeper` had a companion object, when the
+  type was in another file of the same package and when the call was written in the body
+  of a class or a file, so `callers_of Keeper.hold` listed some callers and `tests_for`
+  none. A class or trait and its companion object are one owner, but a value has no
+  member the object alone declares, and a name both declare is the class's on a value,
+  whichever of the two is declared first. An override in a subclass does not take the
+  call. A type written with a path (`keeper: store.Keeper`, `keeper: Types.Inner`) is
+  the declaration that path means from the file. For a type of that name in a package
+  the file does not see, a call is stored unbound and a read leaves no edge; a read used
+  to bind to it by its name alone. Known limits: a written path is always read as a
+  type path, never as a path through a value, so `k: cfg.Keeper` beside
+  `cfg: conf.Conf` leaves a call on `k` unbound and a read with no edge, and
+  `k: store.Keeper` beside a value `store: conf.Conf` binds to the `Keeper` of a package
+  `store` the file sees, which is wrong: the value hides the package.
+  `callers_of` and `tests_for` still match a call stored unbound, on
+  a typed value or on a named object (`Registry.keyOf("k")`), by the last name of the
+  type it wrote, so `k: T.Inner` under `import app.store.{Types => T}` is listed for
+  every `Inner` that declares the method; such rows carry
+  `target_resolution: unresolved`. A type named through a renaming import or a `_root_`
+  import, and a read written with a full object path (`app.store.Registry.entries`),
+  bind nothing; a renaming import whose new name is also a package the file sees
+  (`import conf.{Conf => store}`, then `k: store.Keeper`) binds to the type of that
+  package. When a class and its companion both declare a name and the class
+  overloads it, a call on a value binds to one overload or stays ambiguous depending on
+  which of the two is declared first.
+- `tests_for` a Scala member lists the test code among the callers `callers_of` lists: a
+  method of a spec, or the spec's file when the call is in a test body. The Scala parser
+  writes no test node, so it listed none. A row matched by name only carries the same
+  `target_resolution: unresolved` as in `callers_of`. The count of those rows is in
+  `confidence`, the field `callers_of` uses ("1 of 2 tests matches by name only and may
+  be wrong"), and in the summary. `resolution="direct"` leaves those rows out and
+  `resolution="unresolved"` keeps only them, as in `callers_of`.
+- Scala: when an `update` changes what a Scala file declares, or adds or removes the
+  file, the other indexed Scala files that write a changed name are read again. What a
+  file declares is compared as stored before and after the update: each declaration's
+  package, owner, class or companion object, name, parameters and kind. The names of the
+  declarations that differ are searched as whole words in the source text of every
+  indexed Scala file, without parsing: each file is read once and its words are tested
+  against the set of names, so the cost does not grow with the number of names. An edit
+  that changes no declaration reads no other file; an edit inside a body that adds a
+  local `def` does change one, since a local `def` is stored as a member of its class. A
+  file that is in the change list with unchanged content, as every file edited since
+  the last commit is, is searched like any other. A read of a
+  member that does not exist leaves no edge, so a member renamed away and back, a file
+  deleted and restored, or a member added later left `callers_of` and `tests_for` short
+  of a full build until each reading file was edited. Known limits: the update that
+  finds them reads at most 500 such files again (the first 500 by path, with a warning
+  that gives the count). The files past 500 are recorded and all read again, with no
+  cap, by the next update that has a changed or removed file; until then they keep
+  their edges and no answer says so. A
+  name written only in a comment or a string still counts.
+- Scala: a member `val`, `lazy val`, `implicit val` or named `given` of a class, trait,
+  object or enum is a node of its owner, so `callers_of Registry.entries` and
+  `importers_of Registry.entries` answer for `val entries` as they do for `def entries`.
+  They answered "not found". The node is a `Function` with no parameter list, marked
+  `scala_kind` (`val`, `lazy_val` or `given`), and a read binds on the same evidence as
+  a read of a parameterless `def` (next entry). A call or read in the value's
+  initializer is made by the value, where it was made by the file or the class. A local
+  value, a class or case-class parameter, an abstract `val x: T`, a `var`, an unnamed
+  `given` and a pattern (`val (a, b) =`, `val a, b =`, `val Some(x) =`) are no nodes.
+  Dead code and flow entry points leave these nodes out: an implicit or given value is
+  used with no name written, so an unused plain `val` is not reported dead either. A
+  graph built before reads its Scala files again on the next `update`.
+- `tests_for` says in its summary how many of the tests are direct and how many
+  indirect when any is indirect: "0 direct, 1 indirect (tests of something it calls)".
+- Scala: a member read without parentheses is a use of the member, so `callers_of` a
+  `def entries` with no parameter list lists its readers. It was recorded only for a
+  value with a declared type (`api.entries` on `api: Api`). Now `Registry.entries` on a
+  named object binds to the member of the one `Registry` the file's package and imports
+  mean, a companion object included. A bare `entries` binds when the file imports the
+  member (`import pkg.Registry.entries`, `import pkg.Registry.*` or `._`), or when it is
+  read inside the class, trait or object that declares it. The edge is `CALLS` with
+  `call_syntax: parenless`. A name alone binds nothing: an object of the same name in a
+  package the file does not see, a same-named member of another object, a member that
+  takes parameters, and `import pkg.Registry` followed by a bare `entries` leave no
+  edge, and a parameter, local, lambda parameter or pattern variable of that name hides
+  the member. Not bound: a read of a member the owner, or the type of the value, only
+  inherits (`kid.inherited`, while `kid.inherited("x")` binds); `this.entries`; a read
+  from a class nested in the owner; a name a renaming import gives
+  (`import pkg.{Registry => R}`); and any read of a member that a `def` nested in a
+  method of the same owner shares its name with.
 - Scala: a call on a receiver that has no name (`rows.filter(p).map(f)`,
   `message.text.map(f)`, `make().update(1)`, a call on a block or a
   parenthesised result) is no longer bound by its bare method name. With imports now

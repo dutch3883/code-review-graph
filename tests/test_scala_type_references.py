@@ -348,11 +348,11 @@ def test_a_type_and_its_companion_object_answer_with_the_same_references(tmp_pat
     finally:
         store.close()
 
-    enum, companion = declarations
+    enum, _companion = declarations
     assert enum == "model/Shapes.scala::Color"
     for declaration in declarations:
         assert _referrers(tmp_path, declaration) == {
-            companion,
+            "model/Shapes.scala::Color.default",
             "use/TypeUse.scala::TypeUse",
             "use/ObjectUse.scala::ObjectUse.pick",
         }
@@ -640,7 +640,7 @@ def test_a_call_in_a_class_body_is_not_a_call_to_a_method_of_an_imported_class(t
         ),
     })
 
-    assert _call_targets(tmp_path, "svc/Svc.scala") == {"validate"}
+    assert _call_targets(tmp_path, "svc/Svc.scala::Svc.checked") == {"validate"}
 
 
 def test_importing_a_package_wholesale_puts_no_method_of_its_classes_in_scope(tmp_path):

@@ -114,16 +114,23 @@ def test_callers_of_a_parameterless_def_declared_in_another_file(tmp_path):
     ]
 
 
-@pytest.mark.parametrize("service", [
-    "class S { def run(api: Api) = api.ensureConfigured }",
-    "class S { val api: Api = make(); def run = api.ensureConfigured }",
-    "class S { def run = { val api: Api = make(); api.ensureConfigured } }",
-    "class S(x: Int)(implicit api: Api) { def run = api.ensureConfigured }",
+@pytest.mark.parametrize(("service", "read_of_its_own_val"), [
+    ("class S { def run(api: Api) = api.ensureConfigured }", []),
+    (
+        "class S { val api: Api = make(); def run = api.ensureConfigured }",
+        [("S.run", "S.scala::S.api")],
+    ),
+    ("class S { def run = { val api: Api = make(); api.ensureConfigured } }", []),
+    ("class S(x: Int)(implicit api: Api) { def run = api.ensureConfigured }", []),
 ])
-def test_method_parameters_and_typed_vals_give_the_receiver_type(tmp_path, service):
-    _build(tmp_path, {"app/Api.scala": _API, "app/S.scala": service})
+def test_method_parameters_and_typed_vals_give_the_receiver_type(
+    tmp_path, service, read_of_its_own_val,
+):
+    _build(tmp_path, {"app/Api.scala": _API, "app/S.scala": "package app\n" + service})
 
-    assert _parenless_edges(tmp_path) == [("S.run", "Api.scala::Api.ensureConfigured")]
+    assert _parenless_edges(tmp_path) == [
+        ("S.run", "Api.scala::Api.ensureConfigured"), *read_of_its_own_val,
+    ]
 
 
 @pytest.mark.parametrize("service", [
@@ -133,7 +140,7 @@ def test_method_parameters_and_typed_vals_give_the_receiver_type(tmp_path, servi
     "class S { def run(f: Int) = make().ensureConfigured }",
 ])
 def test_a_receiver_of_unknown_type_is_no_call(tmp_path, service):
-    _build(tmp_path, {"app/Api.scala": _API, "app/S.scala": service})
+    _build(tmp_path, {"app/Api.scala": _API, "app/S.scala": "package app\n" + service})
 
     assert _parenless_edges(tmp_path) == []
 
@@ -237,7 +244,10 @@ def test_a_field_read_does_not_replace_a_call_on_the_same_line(line):
     "def run(api: Api) = { val api, other = make(); api.ensureConfigured }",
 ])
 def test_an_inner_name_hides_the_outer_typed_name(tmp_path, body):
-    _build(tmp_path, {"app/Api.scala": _API, "app/S.scala": f"class S {{ {body} }}"})
+    _build(tmp_path, {
+        "app/Api.scala": _API,
+        "app/S.scala": "package app\n" f"class S {{ {body} }}",
+    })
 
     assert _parenless_edges(tmp_path) == []
 
@@ -249,7 +259,7 @@ def test_an_inner_name_hides_the_outer_typed_name(tmp_path, body):
 ])
 def test_an_inner_name_hides_nothing_outside_its_scope(tmp_path, body):
     _build(tmp_path, {
-        "app/Api.scala": _API, "app/S.scala": f"class S(api: Api) {{ {body} }}",
+        "app/Api.scala": _API, "app/S.scala": "package app\n" f"class S(api: Api) {{ {body} }}",
     })
 
     assert _parenless_edges(tmp_path) == [("S.run", "Api.scala::Api.ensureConfigured")]
@@ -258,7 +268,7 @@ def test_an_inner_name_hides_nothing_outside_its_scope(tmp_path, body):
 def test_an_enclosing_local_wins_over_a_field_in_a_nested_def(tmp_path):
     _build(tmp_path, {
         "app/Api.scala": _API,
-        "app/S.scala": """\
+        "app/S.scala": "package app\n" """\
 class S(api: Api) {
   def run = {
     val api: Other = make()
@@ -382,7 +392,7 @@ def test_known_limit_an_inherited_def_is_not_bound(tmp_path):
     _build(tmp_path, {
         "app/Api.scala": _API,
         "app/ApiLive.scala": "import app.Api\nclass ApiLive extends Api",
-        "app/S.scala": "class S(api: ApiLive) { def run = api.ensureConfigured }",
+        "app/S.scala": "package app\n" "class S(api: ApiLive) { def run = api.ensureConfigured }",
     })
 
     assert _parenless_edges(tmp_path) == []
@@ -402,7 +412,7 @@ def test_a_local_in_a_field_initializer_is_no_field(tmp_path, initializer):
     local = initializer.format(type="Api")
     _build(tmp_path, {
         "app/Api.scala": _API,
-        "app/S.scala": f"""\
+        "app/S.scala": "package app\n" f"""\
 class S extends Base {{
   val h = {local}
   def run = api.ensureConfigured
@@ -418,7 +428,7 @@ def test_a_local_in_a_field_initializer_hides_no_field(tmp_path, initializer):
     local = initializer.format(type="Other")
     _build(tmp_path, {
         "app/Api.scala": _API,
-        "app/S.scala": f"""\
+        "app/S.scala": "package app\n" f"""\
 class S(api: Api) {{
   val h = {local}
   def run = api.ensureConfigured
@@ -433,7 +443,7 @@ class S(api: Api) {{
 def test_a_local_def_or_object_hides_the_outer_typed_name(tmp_path, local):
     _build(tmp_path, {
         "app/Api.scala": _API,
-        "app/S.scala": f"""\
+        "app/S.scala": "package app\n" f"""\
 class S(api: Api) {{
   def run = {{
     {local}
@@ -452,7 +462,10 @@ class S(api: Api) {{
 def test_a_type_that_only_mentions_the_class_gives_no_type(tmp_path, declared):
     _build(tmp_path, {
         "app/Api.scala": _API,
-        "app/S.scala": f"class S {{ def run(api: {declared}) = api.ensureConfigured }}",
+        "app/S.scala": (
+            "package app\n"
+            f"class S {{ def run(api: {declared}) = api.ensureConfigured }}"
+        ),
     })
 
     assert _parenless_edges(tmp_path) == []
@@ -462,7 +475,10 @@ def test_a_type_that_only_mentions_the_class_gives_no_type(tmp_path, declared):
 def test_an_applied_or_qualified_type_binds(tmp_path, declared):
     _build(tmp_path, {
         "app/Api.scala": _API,
-        "app/S.scala": f"class S {{ def run(api: {declared}) = api.ensureConfigured }}",
+        "app/S.scala": (
+            "package app\n"
+            f"class S {{ def run(api: {declared}) = api.ensureConfigured }}"
+        ),
     })
 
     assert _parenless_edges(tmp_path) == [("S.run", "Api.scala::Api.ensureConfigured")]
@@ -490,7 +506,7 @@ def test_a_read_in_a_test_is_coverage_only_when_bound(tmp_path):
     _build(tmp_path, {
         "app/Api.scala": _API,
         "app/User.scala": "case class User(id: Int)",
-        "app/ApiTest.scala": """\
+        "app/ApiTest.scala": "package app\n" """\
 class ApiTest(api: Api, user: User) {
   def test_configured = api.ensureConfigured
   def test_id = user.id
@@ -543,12 +559,12 @@ def test_an_update_of_the_declaring_file_alone_drops_the_edge(tmp_path, changed_
     assert _parenless_edges(tmp_path) == []
 
 
-def test_known_limit_a_def_added_later_waits_for_the_caller_to_be_reparsed(tmp_path):
+def test_a_def_added_later_is_read_by_a_caller_the_update_did_not_touch(tmp_path):
     _build_then_change(
         tmp_path, {"Api.scala": "trait Api", "Service.scala": _SERVICE}, "Api.scala", _API,
     )
 
-    assert _parenless_edges(tmp_path) == []
+    assert _parenless_edges(tmp_path) == [("Service.connect", "Api.scala::Api.ensureConfigured")]
 
 
 def _sample_calls(edges) -> list[tuple[str, str, int, dict]]:
@@ -578,11 +594,11 @@ _SAMPLE_CALLS = [
     ("InMemoryRepo.findById", "get", 18, _UNTYPED_RECEIVER),
     ("InMemoryRepo.save", "put", 21, _UNTYPED_RECEIVER),
     ("InMemoryRepo.save", "println", 22, {}),
+    ("InMemoryRepo.users", "HashMap", 15, {"receiver": "mutable"}),
     ("UserService.apply", "UserService", 34, {}),
     ("UserService.createUser", "User", 26, {}),
     ("UserService.createUser", "Repository.save", 27, _REPO_RECEIVER),
     ("UserService.getUser", "Repository.findById", 31, _REPO_RECEIVER),
-    ("sample.scala", "HashMap", 15, {"receiver": "mutable"}),
 ]
 
 
@@ -625,7 +641,7 @@ def test_parenthesised_calls_are_extracted_as_before(tmp_path):
 def test_a_wildcard_parameter_binds_no_name(tmp_path, parameter):
     _build(tmp_path, {
         "app/Api.scala": _API,
-        "app/S.scala": f"""\
+        "app/S.scala": "package app\n" f"""\
 class S(api: Api) {{
   def run = xs.map(({parameter}) => api.ensureConfigured)
 }}

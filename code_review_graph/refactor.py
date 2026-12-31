@@ -36,6 +36,7 @@ from .graph import (
     _sanitize_name,
     _unescape_name,
 )
+from .inheritance import SCALA_MEMBER_VALUE_KEY
 from .parser import _STORYBOOK_FILE_RE, CodeParser, normalize_file_path
 from .parser import is_test_file as _is_test_file
 from .parser import repo_relative_path as _repo_relative
@@ -2197,6 +2198,10 @@ def find_dead_code(
                 continue
 
         if node.extra.get("verilog_kind"):
+            continue
+
+        # Every member value: an implicit one is used with no name written, and is not marked.
+        if node.extra.get(SCALA_MEMBER_VALUE_KEY):
             continue
 
         # The XSLT processor picks a template with a match from the input
