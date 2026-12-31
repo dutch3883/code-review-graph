@@ -27,7 +27,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from functools import cached_property
-from typing import Iterable, Mapping, Optional
+from typing import Any, Iterable, Mapping, NamedTuple, Optional
 
 #: Languages where a class has one superclass and its other parents are
 #: interfaces. A parent the graph cannot name is then taken to be an interface
@@ -117,6 +117,47 @@ def _only(candidates: Iterable[Optional[str]]) -> Optional[str]:
 
 def _scala_member(package: str, outer: str, name: str) -> str:
     return ".".join(part for part in (package, outer, name) if part)
+
+
+class ScalaDeclared(NamedTuple):
+    """One declaration of a Scala file, by everything a reader of its name binds on."""
+
+    packages: tuple[str, ...]
+    owner: str
+    # A class and its companion object are one owner name.
+    in_object: bool
+    name: str
+    params: str
+    kind: str
+
+
+def scala_declarations_of_file(nodes: Iterable[Any]) -> set[ScalaDeclared]:
+    """What the stored *nodes* of one Scala file declare."""
+    nodes = list(nodes)
+    packages = next(
+        (tuple(node.extra.get("scala_packages") or ()) for node in nodes if node.kind == "File"),
+        (),
+    )
+    types = [node for node in nodes if node.kind == "Class"]
+
+    def in_object(node: Any) -> bool:
+        innermost = node if node.kind == "Class" else max(
+            (
+                owner for owner in types
+                if _scala_member("", owner.parent_name or "", owner.name) == node.parent_name
+                and owner.line_start <= node.line_start <= owner.line_end
+            ),
+            key=lambda owner: owner.line_start, default=None,
+        )
+        return innermost is not None and innermost.extra.get(SCALA_OBJECT_KEY) is True
+
+    return {
+        ScalaDeclared(
+            packages, node.parent_name or "", in_object(node),
+            node.name, node.params or "", node.kind,
+        )
+        for node in nodes if node.kind != "File"
+    }
 
 
 class ScalaDeclarations:
@@ -235,42 +276,6 @@ class ScalaDeclarations:
             },
             {f"{package}.*" for package in packages},
         )
-
-    def files_in_scope_of(self, packages: Iterable[str]) -> set[str]:
-        """Scala files that can name a declaration of one of *packages*.
-
-        A file of the package, a file a chained clause puts inside it, and a file
-        whose import starts with the package or, read from an outer package, with
-        the end of its name. Wider than Scala's rule, never narrower.
-        """
-        wanted = set(packages)
-        scala_files = {
-            row["file_path"] for row in self._conn.execute(
-                "SELECT DISTINCT file_path FROM nodes WHERE language = 'scala'",
-            )
-        }
-        in_scope = {
-            file_path for file_path in scala_files
-            if not wanted.isdisjoint((
-                *self._packages.get(file_path, _SCALA_EMPTY_PACKAGE),
-                *self._enclosing.get(file_path, ()),
-            ))
-        }
-        import_prefixes = tuple({
-            f"{'.'.join(parts[start:])}."
-            for parts in (package.split(".") for package in wanted if package)
-            for start in range(len(parts))
-        })
-        if import_prefixes:
-            in_scope.update(
-                row["file_path"] for row in self._conn.execute(
-                    "SELECT DISTINCT file_path, target_qualified FROM edges "
-                    "WHERE kind = 'IMPORTS_FROM'",
-                )
-                if row["file_path"] in scala_files
-                and row["target_qualified"].startswith(import_prefixes)
-            )
-        return in_scope
 
     def resolve_type(
         self, written: str, context_file: str, imports: Iterable[str],

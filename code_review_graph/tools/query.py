@@ -1137,6 +1137,7 @@ def query_graph(
         # Results matched by a name or an unpinned call, not a traced edge.
         inferred_results = 0
         indirect_results = 0
+        name_only_results = 0
         # (dedupe key, row, edge) for the call-site patterns, collected before
         # emission so repeats can be interleaved behind first sightings.
         call_sites: list[tuple[str, dict[str, Any], GraphEdge]] = []
@@ -1168,12 +1169,18 @@ def query_graph(
                 node_cache[qualified] = store.get_node(qualified)
             return node_cache[qualified]
 
+        def mark_name_only(result: dict[str, Any], certain: bool) -> dict[str, Any]:
+            nonlocal name_only_results
+            if not certain:
+                result["target_resolution"] = RESOLUTION_UNRESOLVED
+                name_only_results += 1
+            return result
+
         def add_call_site(
             key: str, result: dict[str, Any], edge: GraphEdge, certain: bool,
         ) -> None:
             """Stage one call site, marking the uncertain ones."""
-            if not certain:
-                result["target_resolution"] = RESOLUTION_UNRESOLVED
+            mark_name_only(result, certain)
             if resolution == RESOLUTION_DIRECT and not certain:
                 return
             if resolution == RESOLUTION_UNRESOLVED and certain:
@@ -1636,10 +1643,10 @@ def query_graph(
             # The Scala parser writes no Test node: a spec calls the symbol
             # from a method or from the body of its file.
             if node and node.language == "scala":
-                for e, caller, _ in calls_of_target():
+                for e, caller, certain in calls_of_target():
                     if not caller.is_test or caller.qualified_name in seen:
                         continue
-                    result = node_to_dict(caller)
+                    result = mark_name_only(node_to_dict(caller), certain)
                     result["indirect"] = False
                     add_result(result, e)
                     seen.add(caller.qualified_name)
@@ -1856,6 +1863,11 @@ def query_graph(
             # Say it where it is read first: a guessed test link is not a
             # traced one, and an agent should not report it as coverage.
             summary += f"; {inferred_results} of them guesses (see inferred_by)"
+        if pattern == "tests_for" and name_only_results:
+            summary += (
+                f"; {name_only_results} of them match by name only and may be wrong "
+                "(see target_resolution)"
+            )
 
         # A zero here is the dangerous direction: agents read it as "none
         # exist" and either conclude wrongly or fall back to grepping the
@@ -1880,6 +1892,8 @@ def query_graph(
                 # Present only on the rows that are guesses, so a traced row
                 # pays nothing for it.
                 result_fields += ("inferred_by",)
+            if pattern == "tests_for":
+                result_fields += ("target_resolution",)
             if pattern in _CALL_SITE_PATTERNS:
                 # The line is what turns a name into a location, and it costs
                 # one integer. ``target_resolution`` appears only on the rows

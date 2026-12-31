@@ -9424,6 +9424,12 @@ class CodeParser:
                         class_fields.get(receiver) if this_field else bindings.get(receiver)
                     )
                     evidence = "typed_receiver"
+                    if language == "scala" and type_name and "." in type_name:
+                        head, _, nested = type_name.partition(".")
+                        if head in bindings:
+                            # ``k: cfg.Keeper`` is a type nested in the type of the
+                            # value ``cfg``, whatever package is also named ``cfg``.
+                            type_name = f"{bindings[head]}.{nested}" if bindings[head] else ""
                     if isinstance(type_name, _PhpContainerBinding):
                         # Edge extras hold plain strings.
                         type_name, evidence = str(type_name), "container_receiver"

@@ -3762,8 +3762,10 @@ class GraphStore:
                 and isinstance(edge_extra.get("receiver_type"), str)
             ):
                 # ``pet.getName()`` on a ``Pet`` the resolver could not place:
-                # still only a ``Pet`` method by that name.
-                owner = edge_extra["receiver_type"]
+                # still only a ``Pet`` method by that name. A written path
+                # (``T.Inner``) may start with an alias or a value, so only
+                # its last name is compared.
+                owner = edge_extra["receiver_type"].rpartition(".")[2]
             if owner is None:
                 return True
             # The call named a class: ``h.hashCode()`` on a ``Helper``, or
