@@ -1863,10 +1863,11 @@ def query_graph(
             # Say it where it is read first: a guessed test link is not a
             # traced one, and an agent should not report it as coverage.
             summary += f"; {inferred_results} of them guesses (see inferred_by)"
+        name_only_verb = "matches" if name_only_results == 1 else "match"
         if pattern == "tests_for" and name_only_results:
             summary += (
-                f"; {name_only_results} of them match by name only and may be wrong "
-                "(see target_resolution)"
+                f"; {name_only_results} of them {name_only_verb} by name only and may be "
+                "wrong (see target_resolution)"
             )
 
         # A zero here is the dangerous direction: agents read it as "none
@@ -1882,6 +1883,11 @@ def query_graph(
         elif isinstance(unbound_inheritance, list) and unbound_inheritance and node:
             confidence = unbound_inheritors_note(
                 node.name, [e.target_qualified for e in unbound_inheritance],
+            )
+        elif pattern == "tests_for" and name_only_results:
+            confidence = (
+                f"{name_only_results} of {total_results} tests {name_only_verb} by name only "
+                "and may be wrong (see target_resolution)"
             )
         elif resolution == RESOLUTION_ALL:
             confidence = guessed_calls_confidence(resolution_split)

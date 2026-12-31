@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from code_review_graph.graph import GraphStore
-from code_review_graph.incremental import get_db_path
+from code_review_graph.incremental import _scala_files_writing, get_db_path
 from code_review_graph.parser import CodeParser, EdgeInfo
 from code_review_graph.tools.build import build_or_update_graph
 from code_review_graph.tools.query import query_graph
@@ -921,6 +921,19 @@ object Keeper {
   def limit: Int = 1
 }
 """
+_LIMIT_IN_A_SIBLING = """\
+package app.store
+
+trait Keeper {
+  def count(key: String): Int = 1
+}
+
+trait Sibling {
+  def limit: Int = 1
+}
+"""
+_LIMIT_BESIDE_AN_EMPTY_SIBLING = _PATH_KEEPER_SOURCE + "\ntrait Sibling {\n}\n"
+_LIMIT_AS_A_NESTED_CLASS = _PATH_KEEPER_SOURCE.replace("def limit: Int = 1", "class limit")
 # Each reader only reads: a file with no edge into the declaring file is one
 # the update finds by nothing but the member's name.
 _LIMIT_READERS = {
@@ -974,6 +987,12 @@ def _call_edges(root: Path) -> set[tuple[str, str]]:
     pytest.param(
         _LIMIT_IN_COMPANION, [_PATH_KEEPER_SOURCE, _LIMIT_IN_COMPANION, _PATH_KEEPER_SOURCE],
         id="moved-between-class-and-companion",
+    ),
+    pytest.param(
+        _LIMIT_IN_A_SIBLING, [_LIMIT_BESIDE_AN_EMPTY_SIBLING], id="moved-from-another-trait",
+    ),
+    pytest.param(
+        _LIMIT_AS_A_NESTED_CLASS, [_PATH_KEEPER_SOURCE], id="nested-class-becomes-a-member",
     ),
 ])
 def test_every_step_of_a_change_to_a_member_leaves_the_calls_of_a_full_build(
@@ -1048,7 +1067,22 @@ def test_a_test_found_by_name_only_is_marked_like_the_same_row_of_callers_of(tmp
     assert marks["tests_for"] == marks["callers_of"] == {
         "UnreachSpec.calling": "unresolved", "ReachSpec.calling": None,
     }
-    assert "1 of them match by name only and may be wrong" in result["summary"]
+    assert "1 of them matches by name only and may be wrong" in result["summary"]
+
+
+@pytest.mark.parametrize("pattern", ["callers_of", "tests_for"])
+def test_the_count_of_name_only_rows_is_in_the_confidence_of_both_patterns(tmp_path, pattern):
+    _build_committed(tmp_path, {
+        _KEEPER: _KEEPER_TRAIT,
+        "src/test/scala/elsewhere/UnreachSpec.scala": _UNREACHABLE_SPEC,
+        "src/test/scala/store/ReachSpec.scala": _REACHING_SPEC,
+    })
+    target = f"{(tmp_path.resolve() / _KEEPER).as_posix()}::Keeper.count"
+
+    result = query_graph(pattern, target, repo_root=str(tmp_path))
+
+    assert "1 of 2" in result["confidence"]
+    assert "by name only and may be wrong" in result["confidence"]
 
 
 _CONF = """\
@@ -1084,18 +1118,21 @@ def test_a_call_whose_type_path_the_graph_cannot_place_is_still_found_by_the_typ
     assert _callers(tmp_path, *member) == {"Caller.calling"}
 
 
-@pytest.mark.parametrize("value_type, calling", [
-    pytest.param("conf.Conf", "conf/Conf.scala::Conf.Keeper.count", id="typed-value"),
-    pytest.param("Missing", "count", id="value-of-an-unknown-type"),
+@pytest.mark.parametrize("shadow, calling", [
+    pytest.param(
+        "class Shadow(store: conf.Conf) {", "conf/Conf.scala::Conf.Keeper.count",
+        id="typed-value",
+    ),
+    pytest.param("class Shadow(store: Missing) {", "count", id="value-of-an-unknown-type"),
 ])
 def test_a_type_path_that_starts_with_a_value_is_not_a_package_path(
-    tmp_path, value_type, calling,
+    tmp_path, shadow, calling,
 ):
     _build_committed(tmp_path, {
         _KEEPER: _KEEPER_TRAIT,
         "conf/Conf.scala": _CONF,
         "elsewhere/Shadow.scala": (
-            f"package elsewhere\n\nclass Shadow(store: {value_type}) {{\n"
+            f"package elsewhere\n\n{shadow}\n"
             "  def calling(k: store.Keeper) = k.count(\"a\")\n"
             "  def reading(k: store.Keeper) = k.limit\n}\n"
         ),
@@ -1104,6 +1141,124 @@ def test_a_type_path_that_starts_with_a_value_is_not_a_package_path(
     calls = _stored_calls(tmp_path)
     assert calls.get("Shadow.calling") == calling
     assert "Shadow.reading" not in calls
+
+
+def test_a_type_path_that_starts_with_a_value_of_no_declared_type_binds_nothing(tmp_path):
+    _build_committed(tmp_path, {
+        _KEEPER: _KEEPER_TRAIT,
+        "elsewhere/Shadow.scala": (
+            "package elsewhere\n\nclass Shadow {\n  val store = Shadow.made()\n"
+            "  def calling(k: store.Keeper) = k.count(\"a\")\n}\n"
+        ),
+    })
+
+    assert _stored_calls(tmp_path)["Shadow.calling"] == "count"
+
+
+@pytest.mark.parametrize("caller, calling", [
+    pytest.param(
+        "class Caller {\n  def calling(store: store.Keeper) = store.count(\"a\")\n}\n",
+        "store/Keeper.scala::Keeper.count", id="named-like-the-package-of-its-own-type",
+    ),
+    pytest.param(
+        "class Caller {\n"
+        "  def calling(store: Int, k: store.Keeper) = k.count(\"a\")\n}\n",
+        "store/Keeper.scala::Keeper.count", id="beside-a-parameter-named-like-the-package",
+    ),
+    pytest.param(
+        "class Caller {\n"
+        "  def calling(store: conf.Conf)(k: store.Keeper) = k.count(\"a\")\n}\n",
+        "conf/Conf.scala::Conf.Keeper.count", id="after-a-list-that-declares-the-value",
+    ),
+    pytest.param(
+        "class Caller(store: conf.Conf) {\n"
+        "  def calling(store: store.Keeper) = store.count(\"a\")\n}\n",
+        "conf/Conf.scala::Conf.Keeper.count", id="hiding-the-outer-value-its-type-is-nested-in",
+    ),
+])
+def test_a_parameter_is_not_in_scope_of_the_types_of_its_own_list(tmp_path, caller, calling):
+    _build_committed(tmp_path, {
+        _KEEPER: _KEEPER_TRAIT,
+        "conf/Conf.scala": _CONF,
+        "elsewhere/Caller.scala": f"package elsewhere\n\n{caller}",
+    })
+
+    assert _stored_calls(tmp_path).get("Caller.calling") == calling
+
+
+def test_a_reader_already_in_the_change_list_is_read_again_for_a_new_member(tmp_path):
+    without_limit = _PATH_KEEPER_SOURCE.replace("  def limit: Int = 1\n", "")
+    reader = "app/store/Same.scala"
+    updated = tmp_path / "updated"
+    updated.mkdir()
+    _build_committed(updated, {_PATH_KEEPER: without_limit, reader: _LIMIT_READERS[reader]})
+
+    edited = {reader: _LIMIT_READERS[reader] + "// edited, not committed\n"}
+    for uncommitted in (edited, {_PATH_KEEPER: _PATH_KEEPER_SOURCE}):
+        _write(updated, uncommitted)
+        assert build_or_update_graph(repo_root=str(updated), base="HEAD")["status"] == "ok"
+
+    rebuilt = tmp_path / "rebuilt"
+    rebuilt.mkdir()
+    _build_committed(rebuilt, {_PATH_KEEPER: _PATH_KEEPER_SOURCE, **edited})
+    assert _call_edges(updated) == _call_edges(rebuilt) == {
+        (f"{reader}::Same.reading", f"{_PATH_KEEPER}::Keeper.limit"),
+    }
+
+
+def test_a_file_removed_outside_the_change_list_binds_the_readers_of_what_is_left(tmp_path):
+    reader = "app/store/Same.scala"
+    duplicate = "app/store/Duplicate.scala"
+    _build_committed(tmp_path, {
+        _PATH_KEEPER: _PATH_KEEPER_SOURCE,
+        duplicate: "package app.store\n\ntrait Keeper {\n  def other: Int = 1\n}\n",
+        reader: _LIMIT_READERS[reader],
+    })
+    assert _call_edges(tmp_path) == set()
+
+    _write(tmp_path, {duplicate: None})
+    _commit(tmp_path)
+    assert build_or_update_graph(repo_root=str(tmp_path), base="HEAD")["status"] == "ok"
+
+    assert _call_edges(tmp_path) == {
+        (f"{reader}::Same.reading", f"{_PATH_KEEPER}::Keeper.limit"),
+    }
+
+
+def _files_writing(root: Path, names: set[str]) -> set[str]:
+    with GraphStore(get_db_path(root)) as store:
+        return _scala_files_writing(store, root.resolve(), names, set(), [])
+
+
+@pytest.mark.parametrize("name, written, not_written", [
+    pytest.param("limit", "k.limit", "k.limits + unlimit + limit_", id="word"),
+    pytest.param("+", "a + b", "a - b", id="operator"),
+    pytest.param("`a name`", "k.`a name`", "k.`a name too`", id="backticks"),
+    pytest.param("na\u00efve", "k.na\u00efve", "k.na\u00efvet\u00e9", id="not-ascii"),
+    pytest.param("limit_=", "k.limit_=(1)", "k.limit = 1", id="setter"),
+    pytest.param("$anon", "k.$anon", "k.$anonymous", id="dollar"),
+])
+def test_a_changed_name_is_looked_for_as_a_whole_name(tmp_path, name, written, not_written):
+    _build_committed(tmp_path, {
+        "Writes.scala": f"class Writes {{\n  def run(k: K) = {written}\n}}\n",
+        "Other.scala": f"class Other {{\n  def run(k: K) = {not_written}\n}}\n",
+    })
+
+    assert _files_writing(tmp_path, {name, "absent"}) == {"Writes.scala"}
+
+
+def test_many_changed_names_are_looked_for_in_many_files(tmp_path):
+    _build_committed(tmp_path, {
+        f"pkg{number % 7}/Reader{number}.scala": (
+            f"package pkg{number % 7}\n\nclass Reader{number}(k: K) {{\n"
+            f"  def run = k.member{number}{'' if number % 4 == 0 else 'x'}\n}}\n"
+        )
+        for number in range(200)
+    })
+
+    assert _files_writing(tmp_path, {f"member{number}" for number in range(300)}) == {
+        f"pkg{number % 7}/Reader{number}.scala" for number in range(0, 200, 4)
+    }
 
 
 def test_removing_a_second_declaration_of_a_name_binds_the_readers_of_the_first(tmp_path):
@@ -1137,3 +1292,11 @@ def test_the_files_read_again_for_a_changed_name_are_capped_with_a_warning(
 
     assert result["files_updated"] == 3
     assert "8 Scala files write a changed name; reading 2 of them again" in caplog.text
+    assert len(_call_edges(tmp_path)) == 2
+
+    _update(tmp_path, {"other/Unrelated.scala": _LIMIT_READERS["other/Unrelated.scala"] + "\n"})
+
+    rebuilt = tmp_path / "rebuilt"
+    rebuilt.mkdir()
+    _build_committed(rebuilt, {_PATH_KEEPER: _PATH_KEEPER_SOURCE, **_LIMIT_READERS})
+    assert _call_edges(tmp_path) == _call_edges(rebuilt)

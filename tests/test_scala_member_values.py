@@ -258,7 +258,7 @@ def test_a_val_added_or_removed_later_changes_the_answer_on_update(tmp_path):
     assert _member_reads(tmp_path) == _ALL_READS
 
 
-@pytest.mark.parametrize("written_by", ["1", "2"])
+@pytest.mark.parametrize("written_by", ["1", "2", "3"])
 def test_a_graph_built_before_vals_were_nodes_is_reread_by_the_next_update(tmp_path, written_by):
     _build_committed(tmp_path, {
         "core/Registry.scala": _REGISTRY, "main/Main.scala": _READS_ON_THE_OBJECT,

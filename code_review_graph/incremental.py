@@ -361,8 +361,9 @@ _JAVA_RECORD_WORD_RE = re.compile(rb"\brecord\b")
 # bound across files by package, and a node for each member value. A graph built
 # before holds them for no file, so every Scala file reparses once, retried
 # through the nested-scope pending list.
-SCALA_PACKAGE_IDENTITY_VERSION = "3"
+SCALA_PACKAGE_IDENTITY_VERSION = "4"
 _SCALA_PACKAGE_METADATA_KEY = "scala_package_identity_version"
+_SCALA_WORD_RE = re.compile(rb"[\w$]+")
 _CPP_IDENTITY_PENDING_KEY = "cpp_identity_pending"
 _DEPENDENTS_PENDING_KEY = "dependents_reparse_pending"
 
@@ -418,13 +419,15 @@ def _scala_files_writing(
     A read of a member that does not exist leaves no edge, so no edge leads from
     the member, once declared, back to the file that reads it.
     """
-    if not names:
-        return set()
-    word = re.compile(
-        rb"(?<![\w$])(?:%s)(?![\w$])"
-        % b"|".join(re.escape(name.encode()) for name in sorted(names)),
-    )
+    spelled = {name.encode() for name in names}
+    words = {name for name in spelled if _SCALA_WORD_RE.fullmatch(name)}
+    # Backtick, operator and non-ASCII names are no word token; they are few.
+    other = re.compile(
+        rb"(?<![\w$])(?:%s)(?![\w$])" % b"|".join(map(re.escape, sorted(spelled - words))),
+    ) if spelled - words else None
     writing: set[str] = set()
+    if not spelled:
+        return writing
     for rel_path in sorted(_indexed_scala_files(store, repo_root) - already_read):
         path = repo_root / rel_path
         if path.is_symlink() or _should_ignore(rel_path, ignore_patterns):
@@ -433,15 +436,23 @@ def _scala_files_writing(
             source = path.read_bytes()
         except OSError:
             continue
-        if word.search(source):
+        if not words.isdisjoint(_SCALA_WORD_RE.findall(source)) or (
+            other is not None and other.search(source)
+        ):
             writing.add(rel_path)
-    if len(writing) > _MAX_DEPENDENT_FILES:
-        logger.warning(
-            "%d Scala files write a changed name; reading %d of them again",
-            len(writing), _MAX_DEPENDENT_FILES,
-        )
-        return set(sorted(writing)[:_MAX_DEPENDENT_FILES])
     return writing
+
+
+def _scala_readers_within_cap(writing: set[str]) -> tuple[set[str], set[str]]:
+    """Split *writing* into the files to read again now and those left to the next update."""
+    if len(writing) <= _MAX_DEPENDENT_FILES:
+        return writing, set()
+    logger.warning(
+        "%d Scala files write a changed name; reading %d of them again",
+        len(writing), _MAX_DEPENDENT_FILES,
+    )
+    now = set(sorted(writing)[:_MAX_DEPENDENT_FILES])
+    return now, writing - now
 
 
 def _java_record_files(store: GraphStore, repo_root: Path) -> set[str]:
@@ -466,7 +477,7 @@ def _java_record_files(store: GraphStore, repo_root: Path) -> set[str]:
 
 
 def _load_dependents_pending(store: GraphStore) -> set[str]:
-    """Importers whose forced re-parse failed, for the next update to retry.
+    """Dependents an update failed to read again or left past its cap, for the next one.
 
     Their seed's new hash is already stored, so nothing else would find them.
     """
@@ -3949,15 +3960,15 @@ def incremental_update(
 
     # Here, not with the other dependents: what a changed file declares now is
     # known only once it is stored, or removed.
-    scala_readers = _scala_files_writing(
+    scala_readers, scala_readers_left = _scala_readers_within_cap(_scala_files_writing(
         store, repo_root,
         {
             declaration.name
             for path, before in scala_declared_before.items()
             for declaration in before ^ scala_declarations_of_file(store.get_nodes_by_file(path))
         },
-        all_files, ignore_patterns,
-    )
+        set(to_parse), ignore_patterns,
+    ))
     dependent_files |= scala_readers
     all_files |= scala_readers
     edges_only.update(
@@ -3971,9 +3982,11 @@ def incremental_update(
     ))
     parse_and_store(sorted(scala_readers))
 
-    failed_dependents = dependent_files & {error["file"] for error in errors}
-    if failed_dependents != dependents_pending:
-        store.set_metadata(_DEPENDENTS_PENDING_KEY, json.dumps(sorted(failed_dependents)))
+    unread_dependents = (
+        dependent_files & {error["file"] for error in errors}
+    ) | scala_readers_left
+    if unread_dependents != dependents_pending:
+        store.set_metadata(_DEPENDENTS_PENDING_KEY, json.dumps(sorted(unread_dependents)))
 
     # Remap surviving community IDs onto replacement nodes, drop orphan flow
     # rows, and remove community rows that no longer have any members.

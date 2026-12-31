@@ -19,32 +19,43 @@
   to bind to it by its name alone. A path that starts with a value in scope
   (`k: cfg.Keeper` beside `cfg: conf.Conf`) is the type nested in that value's declared
   type, not in a package called `cfg`; when the value has no declared type nothing is
-  bound. Known limits: `callers_of` and `tests_for` still match a call stored unbound, on
+  bound. A parameter is not in scope of the types of its own parameter list, so
+  `def run(store: store.Keeper)` names the `Keeper` of package `store`, or of an outer
+  value `store` when there is one. Known limits: `callers_of` and `tests_for` still match a call stored unbound, on
   a typed value or on a named object (`Registry.keyOf("k")`), by the last name of the
   type it wrote, so `k: T.Inner` under `import app.store.{Types => T}` is listed for
   every `Inner` that declares the method; such rows carry
   `target_resolution: unresolved`. A type named through a renaming import or a `_root_`
   import, and a read written with a full object path (`app.store.Registry.entries`),
-  bind nothing. When a class and its companion both declare a name and the class
+  bind nothing; a renaming import whose new name is also a package the file sees
+  (`import conf.{Conf => store}`, then `k: store.Keeper`) binds to the type of that
+  package. When a class and its companion both declare a name and the class
   overloads it, a call on a value binds to one overload or stays ambiguous depending on
   which of the two is declared first.
 - `tests_for` a Scala member lists the test code among the callers `callers_of` lists: a
   method of a spec, or the spec's file when the call is in a test body. The Scala parser
   writes no test node, so it listed none. A row matched by name only carries the same
-  `target_resolution: unresolved` as in `callers_of`, and the summary counts those rows
-  ("N of them match by name only and may be wrong").
+  `target_resolution: unresolved` as in `callers_of`. The count of those rows is in
+  `confidence`, the field `callers_of` uses ("1 of 2 tests matches by name only and may
+  be wrong"), and in the summary.
 - Scala: when an `update` changes what a Scala file declares, or adds or removes the
   file, the other indexed Scala files that write a changed name are read again. What a
   file declares is compared as stored before and after the update: each declaration's
   package, owner, class or companion object, name, parameters and kind. The names of the
   declarations that differ are searched as whole words in the source text of every
-  indexed Scala file, without parsing; a body-only edit reads no other file. A read of a
+  indexed Scala file, without parsing: each file is read once and its words are tested
+  against the set of names, so the cost does not grow with the number of names. An edit
+  that changes no declaration reads no other file; an edit inside a body that adds a
+  local `def` does change one, since a local `def` is stored as a member of its class. A
+  file that is in the change list with unchanged content, as every file edited since
+  the last commit is, is searched like any other. A read of a
   member that does not exist leaves no edge, so a member renamed away and back, a file
   deleted and restored, or a member added later left `callers_of` and `tests_for` short
   of a full build until each reading file was edited. Known limits: at most 500 such
   files are read again in one update (the first 500 by path, with a warning that gives
-  the count; the rest keep their edges until they are edited or the graph is rebuilt),
-  and a name written only in a comment or a string still counts.
+  the count). The rest are recorded and read again by the next update that has a
+  changed or removed file; until then they keep their edges and no answer says so. A
+  name written only in a comment or a string still counts.
 - Scala: a member `val`, `lazy val`, `implicit val` or named `given` of a class, trait,
   object or enum is a node of its owner, so `callers_of Registry.entries` and
   `importers_of Registry.entries` answer for `val entries` as they do for `def entries`.
